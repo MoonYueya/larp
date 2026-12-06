@@ -85,9 +85,43 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
-/// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
+/// What the icon movie is redrawn as; key caps until the hook sets it.
+///
+/// It is an `AtomicU8` and not a `OnceLock` because the style follows the
+/// device in use: `LARP_PROMPTS=auto` starts with the keys of a keyboard's
+/// stand-in pad and moves to the stock Xbox pictures once a pad is used, as
+/// the title asks for the icon movie again. A style set from the environment
+/// (or from the layer's menu) stays put: [`follow`] is then never asked.
+static STYLE: AtomicU8 = AtomicU8::new(KEY_CAPS);
+
+/// `Style::KeyCaps` as [`STYLE`] holds it.
+const KEY_CAPS: u8 = 0;
+/// `Style::PlayStation` as [`STYLE`] holds it.
+const PLAYSTATION: u8 = 1;
+/// `Style::Xbox` as [`STYLE`] holds it.
+const XBOX: u8 = 2;
+
+/// [`Style`] as [`STYLE`] holds it, and back.
+fn encode(style: Style) -> u8 {
+    match style {
+        Style::KeyCaps => KEY_CAPS,
+        Style::PlayStation => PLAYSTATION,
+        Style::Xbox => XBOX,
+    }
+}
+
+fn decode(held: u8) -> Style {
+    match held {
+        PLAYSTATION => Style::PlayStation,
+        XBOX => Style::Xbox,
+        _ => Style::KeyCaps,
+    }
+}
+
+/// The style the icon movie is redrawn in now.
+fn style_now() -> Style {
+    decode(STYLE.load(Ordering::Relaxed))
+}
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -113,9 +147,11 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over and our redrawn copy of it; `style` is
+/// what the copy was drawn in, so a change of style draws it again.
 struct Drawn {
     original: Box<[u8]>,
+    style: Style,
     redrawn: &'static [u8],
 }
 
@@ -127,12 +163,13 @@ struct Stored {
     redrawn: &'static [u8],
 }
 
-/// The redrawn movies, one per distinct original; icon movies that could
-/// not be redrawn; and where the store keeps each original. A redrawn movie
-/// is never freed: the title may read it for as long as it runs.
+/// The redrawn movies, one per distinct original and style; icon movies that
+/// could not be redrawn, and the style that failed on them; and where the
+/// store keeps each original. A redrawn movie is never freed: the title may
+/// read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<Box<[u8]>>,
+    refused: Vec<(Box<[u8]>, Style)>,
     stored: Vec<Stored>,
 }
 
@@ -193,11 +230,48 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    STYLE.store(encode(style), Ordering::Relaxed);
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
     Ok(())
+}
+
+/// Redraws the icon movie in `style` from now on.
+///
+/// Movies already drawn in another style stay where they are (the title may
+/// still read them) and the next ask for the icon movie draws it again. Pass
+/// the style the device in use calls for; a title that never asks again keeps
+/// the pictures it has.
+pub fn set_style(style: Style) {
+    let held = encode(style);
+    if STYLE.swap(held, Ordering::Relaxed) == held {
+        return;
+    }
+    match style {
+        Style::KeyCaps => tracing::info!("prompts: the icon movie follows the device to key caps"),
+        Style::PlayStation => {
+            tracing::info!("prompts: the icon movie follows the device to PlayStation symbols");
+        }
+        Style::Xbox => tracing::info!("prompts: the icon movie follows the device to Xbox pictures"),
+    }
+}
+
+/// Whether the style follows the device in use, which is only the case when
+/// nothing pinned it: `LARP_PROMPTS=auto` leaves it open, a named style does
+/// not.
+static FOLLOWS: AtomicBool = AtomicBool::new(false);
+
+/// Lets [`set_style`] change the style as the device in use changes.
+pub fn follow_device(follows: bool) {
+    FOLLOWS.store(follows, Ordering::Relaxed);
+}
+
+/// Redraws the icon movie in `style` when the style follows the device.
+pub fn follow(style: Style) {
+    if FOLLOWS.load(Ordering::Relaxed) {
+        set_style(style);
+    }
 }
 
 /// A movie in memory, as the title's address text names it:
@@ -308,11 +382,11 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>, style: Style) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.original == original && drawn.style == style)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -320,7 +394,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept.refused.contains(&(original.clone(), style)) {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -331,7 +405,6 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
     let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
@@ -340,7 +413,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn { original, style, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -351,6 +424,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Xbox => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: the title's own Xbox pictures handed back"
+                ),
             }
             return Some(redrawn);
         }
@@ -359,8 +436,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&(original.clone(), style)) {
+        kept.refused.push((original, style));
     }
     drop(kept);
     warn_once(warning);
@@ -375,7 +452,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let redrawn = unsafe { copy_of(memory) }.and_then(|original| redrawn(original, style_now()));
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(redrawn) = redrawn else {
@@ -418,12 +495,15 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+        match style_now() {
             Style::KeyCaps => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }
             Style::PlayStation => {
                 tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+            }
+            Style::Xbox => {
+                tracing::info!("prompts: the title loads the icon movie with its own Xbox pictures");
             }
         }
     }

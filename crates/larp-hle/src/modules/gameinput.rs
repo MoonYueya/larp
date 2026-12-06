@@ -794,6 +794,15 @@ impl Hub {
     }
 }
 
+/// The prompt style the device in use calls for, applied when the style
+/// follows the device: a pad asks for the title's own Xbox pictures, no pad
+/// for key caps. Only a style nothing pinned moves, and only when it changes.
+fn follow_prompts(any_pad: bool) {
+    use larp_game::prompts::{Style, hook};
+    let called_for = if any_pad { Style::Xbox } else { Style::KeyCaps };
+    hook::follow(called_for);
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -809,6 +818,11 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // The button pictures follow the device in use, when the style was
+        // left to auto: a pad presses something and the stock Xbox pictures
+        // come back, the keyboard takes over again and key caps come back.
+        // Only a style nothing pinned moves, and only when it changes.
+        follow_prompts(any_pad);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn

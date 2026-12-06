@@ -34,6 +34,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The title's own Xbox pictures, handed back as they are; the style a
+    /// pad calls for when nothing named the style at start.
+    Xbox,
 }
 
 impl Style {
@@ -50,6 +53,10 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            // Handed back untouched: the title's own pictures are already
+            // what a pad shows. The hook still answers with the copy it
+            // kept, since the store's buffer is reused.
+            Self::Xbox => Ok(movie.to_vec()),
         }
     }
 }
@@ -694,6 +701,28 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn the_xbox_style_hands_the_title_its_own_pictures_back() {
+        let movie = icon_movie(&known_icons());
+        let none = |_: char| None;
+        let drawn = super::Style::Xbox.redraw(&movie, &none).expect("the own pictures come back");
+        assert_eq!(drawn, movie, "the pictures are unchanged");
+    }
+
+    #[test]
+    fn the_other_styles_do_not_hand_the_pictures_back_unchanged() {
+        let movie = icon_movie(&known_icons());
+        let glyph = |character| super::font::Fonts::open().glyph(character);
+        for style in [super::Style::KeyCaps, super::Style::PlayStation] {
+            match style.redraw(&movie, &glyph) {
+                Ok(drawn) => assert_ne!(drawn, movie, "a redrawn movie differs from the original"),
+                // The smaller movies cannot show every picture; a refusal is
+                // not the same as handing the pictures back.
+                Err(_) => {}
+            }
+        }
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
