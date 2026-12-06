@@ -1381,6 +1381,7 @@ fn listed() {
                 drop(queue);
                 if added > 0 {
                     AVAILABLE.notify_all();
+                    BOOST_WAKE.notify_all();
                 }
             } else {
                 for p in compute_queue.into_iter().chain(graphics_queue) {
@@ -1689,6 +1690,7 @@ const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
 struct Queue {
+    ram_sample: Option<(Instant, bool)>,
     compute: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
@@ -1697,10 +1699,26 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            ram_sample: None,
             compute: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
+    }
+
+    fn can_boost(&mut self) -> bool {
+        if let Some((sampled, allowed)) = self.ram_sample
+            && sampled.elapsed() < RAM_SAMPLE_INTERVAL
+        {
+            return allowed;
+        }
+        let free = crate::host::available_physical_ram();
+        let allowed = ram_has_headroom(free);
+        if self.ram_sample.is_none_or(|(_, previous)| previous != allowed) {
+            tracing::info!(boost_enabled = allowed, free_mib = ?free.map(|b| b >> 20), "pipeline worker RAM guard");
+        }
+        self.ram_sample = Some((Instant::now(), allowed));
+        allowed
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1781,6 +1799,15 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+// Keep parked workers off AVAILABLE so they cannot consume a wake meant
+// for a steady worker when a live draw is queued.
+static BOOST_WAKE: Condvar = Condvar::new();
+const RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const BOOST_RAM_FLOOR: u64 = 6 << 30;
+
+fn ram_has_headroom(free: Option<u64>) -> bool {
+    free.is_some_and(|bytes| bytes >= BOOST_RAM_FLOOR)
+}
 static COMPUTE_BUSY: AtomicUsize = AtomicUsize::new(0);
 
 fn compute_limit(workers: usize) -> usize {
@@ -1810,18 +1837,23 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next(extra: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let limit = compute_limit(WORKERS.load(Ordering::Relaxed) as usize);
-        if let Some(p) = queue.pop(COMPUTE_BUSY.load(Ordering::Relaxed), limit) {
+        let may_work = !extra || ((holding_input() || AT_PHASES.load(Ordering::Relaxed)) && queue.can_boost());
+        if may_work && let Some(p) = queue.pop(COMPUTE_BUSY.load(Ordering::Relaxed), limit) {
             if p.computes() {
                 // Reserve under the queue lock, before the next worker chooses.
                 COMPUTE_BUSY.fetch_add(1, Ordering::Relaxed);
             }
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if extra {
+            BOOST_WAKE.wait_timeout(queue, RAM_SAMPLE_INTERVAL).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -1837,12 +1869,13 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
-fn worker_count() -> usize {
+fn worker_counts() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let value = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let steady = match value.as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
@@ -1850,8 +1883,13 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
         None => (logical * 3 / 4).clamp(2, 24),
     };
-    tracing::info!(workers, "host pipeline workers: started");
-    workers
+    let workers = if value.as_deref() == Some("auto") {
+        logical.clamp(2, 32).max(steady)
+    } else {
+        steady
+    };
+    tracing::info!(workers, steady, dynamic = workers != steady, "host pipeline workers: started");
+    (steady, workers)
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -1871,21 +1909,53 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Select both scheduler priority and explicit opt-out of EcoQoS. Windows
+/// exposes these as independent process settings.
+fn set_process_scheduling() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetPriorityClass, SetProcessInformation,
+    };
+    if std::env::var("LARP_ABOVE_NORMAL").as_deref() != Ok("1") {
+        return;
+    }
+    let qos = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: pseudo-handle for this process; Windows reads the sized stack struct synchronously.
+    let (priority, high_qos) = unsafe {
+        let process = GetCurrentProcess();
+        (
+            SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) != 0,
+            SetProcessInformation(process, ProcessPowerThrottling, (&qos as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of_val(&qos) as u32) != 0,
+        )
+    };
+    tracing::info!(above_normal = priority, high_qos, "pipeline process scheduling");
+}
+
+/// Starts the workers ([`worker_counts`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
+        set_process_scheduling();
+        let (steady, workers) = worker_counts();
         let stack = worker_stack();
         for i in 0..workers {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = stack {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
+            let extra = i >= steady;
+            let spawned = builder.spawn(move || {
                     let mut normal_priority = false;
                     loop {
+                        let asked = Instant::now();
+                        let p = next(extra);
                         let want_normal = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
                         if want_normal != normal_priority {
                             normal_priority = want_normal;
@@ -1901,8 +1971,6 @@ fn workers() -> bool {
                                 let _ = SetThreadPriority(GetCurrentThread(), prio);
                             }
                         }
-                        let asked = Instant::now();
-                        let p = next();
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -2056,6 +2124,14 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &b));
         assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &a));
         assert!(queue.pop(0, 1).is_none());
+    }
+
+    #[test]
+    fn dynamic_worker_guard_requires_six_gib_available() {
+        assert!(!ram_has_headroom(None));
+        assert!(!ram_has_headroom(Some((6 << 30) - 1)));
+        assert!(ram_has_headroom(Some(6 << 30)));
+        assert!(ram_has_headroom(Some(10 << 30)));
     }
 
     #[test]
