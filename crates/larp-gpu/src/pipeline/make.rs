@@ -55,11 +55,12 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// When a budgeted wait first dropped a draw or dispatch with this
+    /// pipeline ([`since_start_ms`]; `u64::MAX`: never). Within
+    /// [`drop_grace`] of it a draw goes on being dropped while the pipeline
+    /// is made; past it `ready` waits in full, so a one-time draw unknown to
+    /// [`Pending::lasting`] is not lost to the budget for good (#335).
+    dropped_at: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -84,7 +85,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -103,7 +104,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -379,15 +380,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+            && in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace())
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
+                // This pipeline has now lost a draw to the budget: draws
+                // with it go on being dropped while it is made, for the
+                // grace at most; then they wait in full (below), so an
+                // unknown one-time draw is not lost for good (#335).
+                let _ = p.dropped_at.compare_exchange(u64::MAX, since_start_ms(), Ordering::Relaxed, Ordering::Relaxed);
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -399,6 +401,49 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Milliseconds since the first ask for the time ([`Pending::dropped_at`]).
+fn since_start_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether a draw with a pipeline first budget-dropped at `dropped_at`
+/// (`u64::MAX`: never) may still be budget-dropped at `now`.
+fn in_drop_grace(dropped_at: u64, now: u64, grace: u64) -> bool {
+    dropped_at == u64::MAX || now.saturating_sub(dropped_at) < grace
+}
+
+/// How long after a pipeline's first budget-dropped draw its draws go on
+/// being dropped while it is made (`LARP_PIPELINE_DROP_GRACE_MS`, 2500 by
+/// default; 0: none, the next ask waits in full as in v1.1.6).
+///
+/// Waiting in full from the second ask on (v1.1.6, for #335) held the
+/// title's recording threads for the whole compile of every pipeline met
+/// while driving: one run's capture had them waiting 150 to 580 ms in
+/// `ready` from mesh dispatches and indirect draws, each a hitch of the
+/// frame, while the driver compiled on its own threads for up to 2.4 s.
+/// What draws every frame loses a frame or a few of one object meanwhile
+/// (it shows when made); the one-time work #335 found (lookup tables,
+/// decoration blends) is `lasting` and waited for regardless. Graphics
+/// pipelines take a driver at most 2.1 s, 90% under 0.45 s.
+fn drop_grace() -> u64 {
+    static GRACE: OnceLock<u64> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = std::env::var("LARP_PIPELINE_DROP_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2500);
+        if pipeline_wait_budget().is_some() {
+            tracing::info!(
+                grace_ms = grace,
+                "pipelines: draws with a pipeline still being made go on being dropped for this long after its first \
+                 (LARP_PIPELINE_DROP_GRACE_MS), then wait for it"
+            );
+        }
+        grace
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -2141,5 +2186,17 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!leftover_tmp);
+    }
+
+    /// A pipeline never dropped may be; one dropped is for the grace after
+    /// its first drop, then waited for in full (#335); no grace is v1.1.6.
+    #[test]
+    fn drops_go_on_for_the_grace_only() {
+        assert!(in_drop_grace(u64::MAX, 10_000, 2500));
+        assert!(in_drop_grace(1_000, 1_000, 2500));
+        assert!(in_drop_grace(1_000, 3_499, 2500));
+        assert!(!in_drop_grace(1_000, 3_500, 2500));
+        assert!(!in_drop_grace(1_000, 1_000, 0), "no grace: the next ask waits");
+        assert!(in_drop_grace(u64::MAX, 0, 0), "the first ask is budgeted still");
     }
 }
