@@ -994,6 +994,18 @@ pub(crate) fn esc_cancel_actions_of_default() -> Vec<u32> {
     esc_cancel_actions_of(&parse_default(DEFAULT_TSV).0)
 }
 
+/// The actions a key reaches (as it reaches the mapper), with their names.
+pub(crate) fn actions_on(param: u32) -> Vec<(u32, String)> {
+    let mouse = crate::nativekbm::mouse_requested();
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for b in &table().bindings {
+        if b.keys.iter().any(|&k| k.is_some() && slot_param(b, k, mouse) == param) && !out.iter().any(|(h, _)| *h == b.action_hash) {
+            out.push((b.action_hash, b.action.clone()));
+        }
+    }
+    out
+}
+
 /// The ids in the table (each once), for checks.
 #[allow(dead_code)]
 pub(crate) fn ids() -> HashSet<String> {
