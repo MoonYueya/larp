@@ -161,7 +161,7 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // Make and retain recently drawn pipelines even if a disk blob exists.
-        let wanted = !self.computes() && super::used::wanted(&self.key);
+        let wanted = !self.computes() && retain_from_history(&self.key);
         let warming = !speculative && !self.computes() && !wanted && !self.keep_for_world.load(Ordering::Relaxed)
             && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -1204,12 +1204,16 @@ pub(crate) fn save_warm_index() {
     }
 }
 
+fn retain_from_history(key: &str) -> bool {
+    prefetch::startup_wanted(key) || super::used::wanted(key)
+}
+
 fn try_warm_skip(
     pending: &Pending,
     warm_map: &HashMap<[u8; 16], [u8; 16]>,
     on_disk: impl Fn(&[u8; 16]) -> bool,
 ) -> bool {
-    try_warm_skip_with_retention(pending, warm_map, on_disk, super::used::wanted(pending.key()))
+    try_warm_skip_with_retention(pending, warm_map, on_disk, retain_from_history(pending.key()))
 }
 
 // Kept graphics PSOs (base and quad variants) must reach the workers, not
@@ -1410,11 +1414,17 @@ fn listed() {
             vec![build_chunk(&resolved_recipes)]
         };
 
-        let (compute_queue, graphics_queue, keys, warm_skipped, variants, queued_total) = {
+        let (compute_queue, mut graphics_queue, keys, warm_skipped, variants, queued_total) = {
             let mut shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             let shared_map = shared_guard.get_or_insert_with(|| HashMap::with_capacity(resolved_recipes.len()));
             plan_listed_queues(batches, shared_map)
         };
+        let slow_history = graphics_queue.iter().filter(|p| prefetch::startup_wanted(p.key())).count();
+        if slow_history != 0 {
+            // The normal graphics lane builds these first and keeps its FIFO otherwise.
+            // The separately scheduled compute lane and live requests keep their priority.
+            graphics_queue.sort_by_key(|p| !prefetch::startup_wanted(p.key()));
+        }
         WARM_SKIPPED.fetch_add(warm_skipped, Ordering::Relaxed);
         if !compute_queue.is_empty() || !graphics_queue.is_empty() {
             if workers() {
@@ -1445,6 +1455,7 @@ fn listed() {
             listed = recipes.len(),
             queued = queued_total,
             warm_skipped,
+            slow_history,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,

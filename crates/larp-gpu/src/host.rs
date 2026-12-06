@@ -3788,9 +3788,8 @@ impl Drop for Deferred {
 /// the frame while the title records the next one. What is left out with
 /// it: the look whether the presented frame is black (diagnostics; it
 /// reads the frame back at once). A frame that is saved or listed is
-/// presented the old way. Once every second and a half a submission
-/// settles the flights all the same, for the sweep that lets idle host
-/// objects go (it needs nothing in the air).
+/// presented the old way. Periodic sweeps use deferred retirement for
+/// idle host objects without draining unrelated flights.
 ///
 /// What it assumes beyond today: memory the title rewrites between two of
 /// its submissions, without waiting for the first, may be seen by the
@@ -5728,7 +5727,20 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        // Log the head flight before the title's watchdog can
+                        // terminate the run. A timeout is only an observation;
+                        // never land the flight until its fence is signalled.
+                        let result = {
+                            let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+                            WaitForSingleObject(event, 2_000)
+                        };
+                        if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            let completed = host.fences[queue].GetCompletedValue();
+                            let removed = host.device.GetDeviceRemovedReason().err().map(|e| e.code().0 as u32);
+                            tracing::warn!(queue = crate::queues::name(queue), target, completed,
+                                ?removed, wait_result = result.0, "relay: GPU fence not signalled after a long wait");
+                            wait_card(event, "the relay");
+                        }
                     })
                 };
                 if waited.is_err() {
@@ -9265,25 +9277,16 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // Sweep before this submission starts. Idle entries can be removed
+        // even with flights in the air; their resources are retired safely.
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
+            // Run sweep without draining the GPU pipeline: stage::sweep and
+            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
+            // refcounts, and deferred retirement (`retire_release`).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
