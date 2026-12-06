@@ -819,8 +819,7 @@ type ProcessEventsFn = unsafe extern "C" fn();
 
 /// `LARP_MENU_MAPPINGS=1`: the `INPUT_CURSOR_*` (and look) mappings and the
 /// mouse events.
-static MAPPINGS_ON: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("LARP_MENU_MAPPINGS").is_ok_and(|v| v.trim() == "1"));
+static MAPPINGS_ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().menu_mappings);
 /// `LARP_NATIVE_KEYMAP=1` (`crate::keymap`): the keys by action.
 static KEYS_ON: LazyLock<bool> = LazyLock::new(crate::keymap::requested);
 
@@ -841,7 +840,7 @@ thread_local! {
 /// The switch is on (asked for; the hooks may still have been refused):
 /// the menu mappings (`LARP_MENU_MAPPINGS`) or the keys (`LARP_NATIVE_KEYMAP`).
 pub(crate) fn requested() -> bool {
-    *MAPPINGS_ON || *KEYS_ON
+    crate::input_gates::gates().menumappings_hooks()
 }
 
 /// The mouse goes to the title's mapper now.
