@@ -951,8 +951,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
-const WARM_INDEX_MAGIC: &[u8; 8] = b"VICBIDX1";
-const WARM_INDEX_FILE: &str = "blobs-index.bin";
+const WARM_INDEX_MAGIC: &[u8; 8] = b"VICBIDX2";
+const WARM_INDEX_FILE: &str = "blobs-index-v2.bin";
 
 static WARM_PAIRS: Mutex<Option<HashMap<[u8; 16], [u8; 16]>>> = Mutex::new(None);
 static WARM_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -968,27 +968,65 @@ fn record_warm_pair(pending_key: [u8; 16], blob_key: [u8; 16]) {
     }
 }
 
+// The index is only a prewarm hint; requested pipelines still derive their
+// real content key and follow the normal blob and driver validation path.
+// Keep it across packaging/launcher changes, not across pipeline semantics
+// changes. If new inputs to pending-key generation or host creation are
+// introduced, add them here (or bump the index version).
+fn warm_sources() -> &'static [u8; 32] {
+    static SOURCES: OnceLock<[u8; 32]> = OnceLock::new();
+    SOURCES.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        let inputs = [
+            env!("CARGO_PKG_VERSION"),
+            include_str!("../pipeline.rs"),
+            include_str!("host.rs"),
+            include_str!("blobs.rs"),
+            include_str!("../shader_cache.rs"),
+            include_str!("../shader_replace.rs"),
+            // Unlike the DXIL cache, this index is shared by all shaders.
+            include_str!("../../../larp-shader/src/emit/by_hash/alike.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/batched_lane_reads.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/chosen_samplers.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/code.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/counted_views.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/defrag_scan.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/exchanged_adds.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/half_wave_lds.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/idle_lds_reads.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/ordered_views.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/own_barriers.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/rules.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/stripped_gone.rs"),
+            include_str!("../../../larp-shader/src/emit/by_hash/whole.rs"),
+            include_str!("../../../larp-shader/src/emit/sites/table.rs"),
+        ];
+        for input in larp_shader::sources().iter().copied().chain(inputs) {
+            h.update(&(input.len() as u64).to_le_bytes());
+            h.update(input.as_bytes());
+        }
+        *h.finalize().as_bytes()
+    })
+}
+
 fn warm_fingerprint() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(WARM_INDEX_MAGIC);
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(meta) = std::fs::metadata(exe)
-    {
-        h.update(&meta.len().to_le_bytes());
-        if let Ok(mtime) = meta.modified()
-            && let Ok(since) = mtime.duration_since(std::time::UNIX_EPOCH)
-        {
-            h.update(&since.as_nanos().to_le_bytes());
-        }
+    h.update(warm_sources());
+    if crate::host::host().is_some() {
+        crate::descriptor::host::probe_view_limit();
     }
     crate::shader_replace::fingerprint(&mut h);
+    h.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    h.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    h.update(&larp_shader::emit::host_float_bits().to_le_bytes());
     for var in [
         "LARP_WAVE32",
         "LARP_D3D12_DEBUG",
         "LARP_D3D12_GBV",
         "LARP_LEAVE_OUT",
         "LARP_AMD_GLASS_PREPASS",
-    ] {
+    ].into_iter().chain(larp_shader::SWITCHES.iter().copied()) {
         h.update(var.as_bytes());
         h.update(&[0]);
         if let Some(val) = std::env::var_os(var) {
@@ -1053,10 +1091,21 @@ fn decode_warm_index(bytes: &[u8], expected_fp: &[u8; 32]) -> Option<HashMap<[u8
 }
 
 fn load_warm_index(dir: &std::path::Path, fp: &[u8; 32]) -> HashMap<[u8; 16], [u8; 16]> {
-    let Ok(bytes) = std::fs::read(dir.join(WARM_INDEX_FILE)) else {
-        return HashMap::new();
+    let began = Instant::now();
+    let (pairs, status) = match std::fs::read(dir.join(WARM_INDEX_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, "missing"),
+        Err(_) => (None, "unreadable"),
+        Ok(bytes) if bytes.len() >= 40 && &bytes[..8] == WARM_INDEX_MAGIC && &bytes[8..40] != fp => {
+            (None, "fingerprint mismatch")
+        }
+        Ok(bytes) => match decode_warm_index(&bytes, fp) {
+            Some(pairs) => (Some(pairs), "loaded"),
+            None => (None, "invalid"),
+        },
     };
-    decode_warm_index(&bytes, fp).unwrap_or_default()
+    tracing::info!(status, pairs = pairs.as_ref().map_or(0, HashMap::len), ms = began.elapsed().as_millis() as u64,
+        "pipeline warm index");
+    pairs.unwrap_or_default()
 }
 
 fn write_warm_encoded(dir: &std::path::Path, encoded: &[u8]) -> std::io::Result<()> {
@@ -2212,7 +2261,16 @@ mod tests {
         std::fs::write(&index_path, &valid_bytes).unwrap();
         assert_full_fallback(&load_warm_index(dir, &other_fp));
 
-        // Case F: flushing overwrites corrupt blobs-index.bin cleanly and leaves no .tmp behind.
+        // A legacy index is not an assertion about the current semantics.
+        let mut legacy_bytes = valid_bytes.clone();
+        legacy_bytes[..8].copy_from_slice(b"VICBIDX1");
+        let payload_len = legacy_bytes.len() - 32;
+        let legacy_hash = blake3::hash(&legacy_bytes[..payload_len]);
+        legacy_bytes[payload_len..].copy_from_slice(legacy_hash.as_bytes());
+        std::fs::write(&index_path, &legacy_bytes).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Flushing overwrites a bad index cleanly and leaves no .tmp behind.
         std::fs::write(&index_path, b"corrupt-blobs-index").unwrap();
         write_warm_index(dir, &fp, &pairs).unwrap();
         assert_eq!(load_warm_index(dir, &fp), pairs);
