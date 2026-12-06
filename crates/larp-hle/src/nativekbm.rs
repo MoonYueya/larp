@@ -654,8 +654,8 @@ pub(crate) fn minigame_mouse_gain() -> f32 {
     *GAIN
 }
 
-/// The centred axis (the PC RAGE's `IOMS_MOUSE_CENTEREDAXIS`, which the GTA
-/// VI has neither in data nor in code): while a stick minigame that reads the stick's POSITION is on (the
+/// The centred axis (the PC RAGE's `IOMS_MOUSE_CENTEREDAXIS`, which the
+/// title has neither in data nor in code): while a stick minigame that reads the stick's POSITION is on (the
 /// Slim Jim `0xF4FDC93B`, the two-stick lockpick `0xD8F9E406`: `0x36f1e10`
 /// reads the value clamped to [-1, 1] every frame and sums nothing), the
 /// mouse's counts move a point that starts at the centre, kept in the unit
