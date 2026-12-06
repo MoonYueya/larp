@@ -208,8 +208,8 @@ const SUMMARY_EVERY_US: u64 = 5_000_000;
 /// Summaries with counts sent and the source never the mouse before the warning.
 const NEVER_MOUSE_AFTER: u64 = 2;
 
-static WANTED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("LARP_NATIVE_MOUSE_LOOK").is_ok_and(|v| v.trim() == "1"));
+/// `LARP_NATIVE_MOUSE_LOOK=1` with what it needs (`crate::input_gates`).
+static WANTED: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().mouse_look);
 
 fn env_f32(name: &str) -> Option<f32> {
     std::env::var(name)
@@ -1091,23 +1091,8 @@ pub unsafe fn install(base: usize) {
     if !*WANTED {
         return;
     }
-    let mouse_camera = crate::mousehook::wanted();
-    let missing: Vec<&str> = [
-        (!crate::menumappings::requested(), "LARP_MENU_MAPPINGS=1"),
-        (!crate::nativekbm::requested(), "LARP_NATIVE_KBM=1"),
-        (!crate::nativekbm::mouse_requested(), "LARP_NATIVE_KBM_MOUSE=1"),
-    ]
-    .into_iter()
-    .filter_map(|(m, what)| m.then_some(what))
-    .collect();
-    if !missing.is_empty() || mouse_camera {
-        tracing::warn!(
-            missing = %missing.join(", "),
-            direct_camera_on = mouse_camera,
-            "mouse look: LARP_NATIVE_MOUSE_LOOK needs the native mouse path and the direct camera off (leave LARP_MOUSE_CAMERA unset or set it to stick): not placed (the mouse stays on the right stick)"
-        );
-        return;
-    }
+    // What it needs (the device, its mouse, the menu mappings, the direct
+    // camera off) is checked by `crate::input_gates`, which warns.
     let checks: [(&str, usize, &[u8]); 4] = [
         ("a050a0 (look node update)", NODE_UPDATE, &NODE_CODE),
         ("4db8640 (action value)", ACTION_VALUE, &ACTION_VALUE_CODE),

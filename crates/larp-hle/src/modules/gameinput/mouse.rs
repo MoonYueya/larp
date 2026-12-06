@@ -2368,14 +2368,20 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KILLFOCUS => {
+            crate::nativekbm::focus_lost();
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
+        wm::WM_ACTIVATEAPP if wparam == 0 => {
+            crate::nativekbm::focus_lost();
+            false
+        }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                crate::nativekbm::focus_lost();
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
