@@ -337,6 +337,21 @@ pub fn is_map_active() -> bool {
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
 }
 
+/// Whether the title's world map is open and updating, whatever the `F10`
+/// menu does (`crate::menucursor` asks it at each present).
+pub(crate) fn is_map_open_now() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
+    let map_cam = LIVE_MAP_CAM.load(Ordering::Acquire) as u64;
+    let last = LAST_MAP_UPDATE_US.load(Ordering::Acquire);
+    let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
+    // SAFETY: `BASE` is set only for the matching build.
+    unsafe { is_map_active_at(base, handler, map_cam, recent) }
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
