@@ -257,9 +257,17 @@ fn folder() -> Result<PathBuf, String> {
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    // Profiles can keep the translated game shaders for replacements that
+    // are incompatible with their host descriptor layout.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
+    });
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));

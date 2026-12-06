@@ -149,12 +149,14 @@ impl Record {
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
 /// by hash); and the pipelines a draw asked a quad mask variant of.
+type PendingShader = (String, Vec<u8>);
+
 #[derive(Default)]
 struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<Arc<Shader>>,
+    fresh_shaders: Vec<PendingShader>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
 }
@@ -165,7 +167,7 @@ impl Noted {
             self.fresh.push((key.to_owned(), record.body()));
             for shader in shaders {
                 if self.shaders.insert(shader.hash.clone()) {
-                    self.fresh_shaders.push(Arc::clone(shader));
+                    self.fresh_shaders.push((shader.hash.clone(), shader.container.clone()));
                 }
             }
         }
@@ -268,7 +270,7 @@ pub(crate) fn seed_disk_and_noted(
     noted.keys.extend(keys);
     noted.fresh.retain(|(k, _)| !noted.keys.contains(k));
     noted.shaders.extend(shaders);
-    noted.fresh_shaders.retain(|s| !noted.shaders.contains(&s.hash));
+    noted.fresh_shaders.retain(|(hash, _)| !noted.shaders.contains(hash));
     noted.quads.extend(quads);
     noted.fresh_quads.retain(|k| !noted.quads.contains(k));
 }
@@ -320,8 +322,8 @@ fn write_records<'a>(
     Ok(whole)
 }
 
-fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+fn append_shaders(path: &Path, whole: u64, shaders: &[PendingShader]) -> io::Result<u64> {
+    append(path, whole, SHADERS_TAG, shaders.iter().map(|(_, container)| container.as_ref()))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -340,7 +342,7 @@ fn save_to(
     dir: &Path,
     disk: &mut Option<Disk>,
     noted: &Mutex<Option<Noted>>,
-    append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+    append_shaders: impl FnOnce(&Path, u64, &[PendingShader]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
     let (fresh, fresh_shaders, fresh_quads) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
@@ -371,14 +373,14 @@ fn save_to(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);

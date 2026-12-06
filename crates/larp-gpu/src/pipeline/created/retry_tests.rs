@@ -93,7 +93,7 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             &mut out,
             whole,
             SHADERS_TAG,
-            shaders.iter().map(|shader| shader.container.as_slice()),
+            shaders.iter().map(|(_, container)| container.as_slice()),
         )?;
         out.flush()?;
         Ok(whole)
