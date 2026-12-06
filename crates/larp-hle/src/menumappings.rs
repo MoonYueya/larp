@@ -319,10 +319,10 @@ const _: () = assert!(joaat("INPUT_LOOK_LR") == 0xa987_235f);
 const _: () = assert!(joaat("INPUT_LOOK_UD") == 0xd204_7988);
 /// With the mouse look (`crate::mouselook`): the weapon/radial wheel's
 /// selection by the mouse's relative axes, as the PC reference (`INPUT_RADIAL_MENU_NAV_LR/UD`
-/// = `Mouse_Move_X/Y`; in the GTA VI data only `PAD_RX/RY`, whole axis), with
+/// = `Mouse_Move_X/Y`; in the title's data only `PAD_RX/RY`, whole axis), with
 /// the flags of the wheel's own stick mapping in the active sets.
 ///
-/// The GTA VI's weapon wheel itself: the context the title asks for when
+/// The title's weapon wheel itself: the context the title asks for when
 /// `INPUT_OPEN_WHEEL_MENU` completes (`0x632df0af`, `0x19cfa60` at that
 /// very frame, measured with the pad's LB) has 27 actions of its own, the named
 /// `INPUT_OPEN_WHEEL_MENU` and 26 without a name; its only stick axes are
@@ -446,7 +446,7 @@ fn source_key(i: usize) -> u32 {
     joaat_runtime(&format!("larp_source_{}", SOURCES[i].name))
 }
 /// An action of our mappings: a name (`INPUT_*`, its joaat) or, for an
-/// action of the GTA VI without a name, its hash as the data holds it (`0x...`).
+/// action of the title without a name, its hash as the data holds it (`0x...`).
 fn action_hash(name: &str) -> u32 {
     name.strip_prefix("0x")
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())

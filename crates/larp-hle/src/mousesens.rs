@@ -354,7 +354,7 @@ pub const TEXT_KEYS: [u32; 8] = [
 
 /// The PC reference's names for these settings ("Mouse look sensitivity", "Mouse
 /// aim sensitivity", in Portuguese "Sensibilidade de visão/mira do
-/// mouse"), split per axis as the GTA VI members are. English, Portuguese.
+/// mouse"), split per axis as the title's members are. English, Portuguese.
 const TEXTS: [(u32, &str, &str); 8] = [
     (0x1ceb_2258, "Mouse look sensitivity (horizontal)", "Sensibilidade de visão do mouse (horizontal)"),
     (0xa3e8_0da6, "Mouse look sensitivity (vertical)", "Sensibilidade de visão do mouse (vertical)"),
