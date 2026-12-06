@@ -1,4 +1,4 @@
-//! Opt-in replay of the graphics PSOs which cost the most on first use.
+//! Learn slow graphics PSOs for startup prewarm, with separate opt-in idle replay.
 //! The sidecar only ranks logical keys. Driver blobs still go through Store.
 mod plan;
 use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED, WAITING};
@@ -43,7 +43,10 @@ pub(in crate::pipeline) fn start(dir: &Path) {
     if let Some(stack) = super::worker_stack() {
         builder = builder.stack_size(stack);
     }
-    match builder.spawn(move || run(rx, path, plan)) {
+    // A low-priority thread can still contend with live draws inside the driver.
+    // Keep learning and menu prewarm independent from speculative in-play creation.
+    let idle_replay = std::env::var("LARP_PSO_IDLE_REPLAY").as_deref() == Ok("1");
+    match builder.spawn(move || run(rx, path, plan, idle_replay)) {
         Ok(thread) => {
             *worker = Some(thread);
             let _ = STARTUP.set(startup);
@@ -109,18 +112,22 @@ fn load_plan(path: &Path) -> plan::Plan {
     }
 }
 
-fn run(rx: mpsc::Receiver<Sample>, path: PathBuf, mut plan: plan::Plan) {
+fn idle_keys(plan: &plan::Plan, idle_replay: bool) -> Vec<String> {
+    if idle_replay { plan.replay() } else { Vec::new() }
+}
+
+fn run(rx: mpsc::Receiver<Sample>, path: PathBuf, mut plan: plan::Plan, idle_replay: bool) {
     // SAFETY: only the calling thread is affected.
     unsafe {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-    let mut keys = plan.replay().into_iter().peekable();
+    let mut keys = idle_keys(&plan, idle_replay).into_iter().peekable();
     let mut dirty = false;
     let mut report = Instant::now();
     let (mut prefetched, mut ready_first, mut waited_first, mut over_20ms) =
         (0u64, 0u64, 0u64, 0u64);
-    tracing::info!(candidates = keys.len(), "PSO lookahead: started");
+    tracing::info!(idle_replay, candidates = keys.len(), "PSO lookahead: started");
     loop {
         let quit = STOP.load(Acquire);
         let replay = !quit
@@ -197,6 +204,18 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf, mut plan: plan::Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_idle_replay_still_keeps_startup_and_learning() {
+        let mut plan = plan::Plan::default();
+        let key = "a".repeat(32);
+        plan.used(&key, Duration::from_millis(200));
+        assert!(idle_keys(&plan, false).is_empty());
+        assert_eq!(idle_keys(&plan, true), [key.clone()]);
+        assert_eq!(plan.startup_keys(), [key]);
+        assert_eq!(plan::Plan::parse(&plan.encode()).startup_keys(), plan.startup_keys());
+    }
+
     #[test]
     fn respects_queue_ownership_and_releases_failed_guesses() {
         let p = Pending::new(Vec::new(), None);
