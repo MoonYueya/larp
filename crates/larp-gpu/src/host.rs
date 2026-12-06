@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -3788,8 +3788,8 @@ impl Drop for Deferred {
 /// the frame while the title records the next one. What is left out with
 /// it: the look whether the presented frame is black (diagnostics; it
 /// reads the frame back at once). A frame that is saved or listed is
-/// presented the old way. Periodic sweeps use deferred retirement for
-/// idle host objects without draining unrelated flights.
+/// presented the old way. Periodic sweeps can retire idle resources without
+/// draining unrelated flights when memory is not under pressure.
 ///
 /// What it assumes beyond today: memory the title rewrites between two of
 /// its submissions, without waiting for the first, may be seen by the
@@ -4585,13 +4585,42 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
+/// At most one forced sweep per interval while there are flights in the air.
 const SWEEP_SETTLE_MS: u64 = 5000;
+
+/// Bytes in the release-only queue whose fence has not completed yet. The
+/// background reaper's independent bound cannot see these bytes.
+fn release_waiting_for_fence() -> usize {
+    let done = FINISHED.load(Ordering::Acquire);
+    RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|(at, ..)| *at > done)
+        .fold(0usize, |sum, (_, bytes, _)| sum.saturating_add(*bytes))
+}
+
+fn sweep_needs_settle(free_ram: Option<u64>, card_usage_and_limit: Option<(u64, u64)>, waiting_bytes: usize) -> bool {
+    const LOW_RAM: u64 = 4 << 30;
+    free_ram.is_some_and(|free| free < LOW_RAM)
+        || card_usage_and_limit.is_some_and(|(used, limit)| used >= limit)
+        || waiting_bytes >= REAPER_BYTE_BUDGET
+}
+
+#[cfg(test)]
+mod sweep_pressure_tests {
+    use super::{REAPER_BYTE_BUDGET, sweep_needs_settle};
+
+    #[test]
+    fn healthy_or_unavailable_counters_do_not_serialize_sweeps() {
+        assert!(!sweep_needs_settle(Some(4 << 30), Some((700, 800)), REAPER_BYTE_BUDGET - 1));
+        assert!(!sweep_needs_settle(None, None, 0));
+    }
+
+    #[test]
+    fn each_pressure_signal_independently_triggers_a_settled_sweep() {
+        assert!(sweep_needs_settle(Some((4 << 30) - 1), None, 0));
+        assert!(sweep_needs_settle(None, Some((800, 800)), 0));
+        assert!(sweep_needs_settle(None, None, REAPER_BYTE_BUDGET));
+    }
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -9277,16 +9306,35 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
-        // Sweep before this submission starts. Idle entries can be removed
-        // even with flights in the air; their resources are retired safely.
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
+        static SWEPT: AtomicU64 = AtomicU64::new(0);
+        if !behind || now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed)) >= SWEEP_SETTLE_MS {
+            if behind {
+                let free_ram = available_physical_ram();
+                let card = crate::cardmem::figures();
+                // The reaper's budget applies after the fence. Before it, this queue
+                // can retain large shadows even after the sweep unlinks them.
+                let waiting_bytes = release_waiting_for_fence();
+                let card_room = card.map(|f| (f.used, f.target().saturating_sub(f.reserve())));
+                if sweep_needs_settle(free_ram, card_room, waiting_bytes) {
+                    #[cfg(feature = "diagnostics")]
+                    let waiting = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_SYNC);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                        READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                    static LAST_SAID: AtomicU64 = AtomicU64::new(0);
+                    let now = now_ms();
+                    if now.saturating_sub(LAST_SAID.load(Ordering::Relaxed)) >= 30_000 {
+                        LAST_SAID.store(now, Ordering::Relaxed);
+                        tracing::info!(free_ram_mib = ?free_ram.map(|b| b >> 20),
+                            card_used_and_limit_mib = ?card_room.map(|(u, t)| (u >> 20, t >> 20)),
+                            fence_retired_mib = waiting_bytes >> 20,
+                            "sweep: settled in-flight work under memory pressure");
+                    }
+                }
+            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
