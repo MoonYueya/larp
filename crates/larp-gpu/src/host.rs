@@ -1930,6 +1930,15 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // NVIDIA GPUs have min=32, max=32 wave lanes (AMD RDNA is 32..64, Intel is 8/16..32).
+            let nvidia = o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 32;
+            larp_shader::emit::set_host_nvidia(nvidia);
+            if nvidia && larp_shader::emit::host_float_bits() != 0 {
+                tracing::info!(
+                    bits = larp_shader::emit::host_float_bits(),
+                    "NVIDIA float forms enabled (FMax/FMin, med3 clamp, legacy_mul; LARP_HOST_FLOAT=0 to disable)"
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -13395,7 +13404,23 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let no_tearing = std::env::var("LARP_NO_TEARING")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
+            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            let oversized = {
+                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    width > mw || height > mh
+                } else {
+                    false
+                }
+            };
+            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14366,13 +14391,20 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
+        // Keep height 1px short of full monitor height by default (override with LARP_BORDERLESS_EXACT=1)
+        // so Windows DWM stays in Composed Flip instead of switching to Direct/Independent Flip (MPO),
+        // which causes "No Signal" black screens on 240Hz+ DSC monitors when presenting 4K on a 1440p screen.
+        let exact = std::env::var("LARP_BORDERLESS_EXACT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        let borderless_h = if exact { m.bottom - m.top } else { (m.bottom - m.top).saturating_sub(1) };
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             m.left,
             m.top,
             m.right - m.left,
-            m.bottom - m.top,
+            borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
