@@ -214,6 +214,9 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    // Pre-#376 native Windows cache; read-only and never used for a warm skip.
+    legacy: Option<PathBuf>,
+    legacy_known: OnceLock<DiskIndex>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -223,6 +226,10 @@ struct Store {
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>) -> Self {
+        let legacy = match &scope {
+            Scope::NativeWindows(Some(identity)) => Some(root.join(if identity.pix { "blobs-pix" } else { "blobs" })),
+            _ => None,
+        };
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -236,6 +243,8 @@ impl Store {
         };
         Self {
             entries,
+            legacy,
+            legacy_known: OnceLock::new(),
             pending: Arc::default(),
             pending_count: Arc::default(),
             known: OnceLock::new(),
@@ -429,6 +438,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Of LOADED, PSOs validated by the driver from the pre-scoping folder.
+pub(crate) static ADOPTED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -629,9 +640,18 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(BlobBytes::Shared(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
+    read_file(dir, name, store.known.get(), false)
+}
+
+fn read_legacy(store: &Store, name: &str) -> Found {
+    let Some(dir) = &store.legacy else { return Found::Absent };
+    read_file(dir, name, Some(store.legacy_known.get_or_init(|| DiskIndex::scan(dir))), true)
+}
+
+fn read_file(dir: &Path, name: &str, index: Option<&DiskIndex>, strict: bool) -> Found {
     let parsed_key = parse_hex_key(name);
     if let Some(key) = parsed_key
-        && let Some(index) = store.known.get()
+        && let Some(index) = index
         && !index.contains(&key)
     {
         return Found::Absent;
@@ -642,7 +662,7 @@ fn read(store: &Store, name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(key) = parsed_key
-                && let Some(index) = store.known.get()
+                && let Some(index) = index
             {
                 index.remove(&key);
             }
@@ -650,7 +670,7 @@ fn read(store: &Store, name: &str) -> Found {
         }
         Err(_) => {
             if let Some(key) = parsed_key
-                && let Some(index) = store.known.get()
+                && let Some(index) = index
             {
                 index.remove(&key);
             }
@@ -660,12 +680,12 @@ fn read(store: &Store, name: &str) -> Found {
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && (fast_blob_read() || bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]);
+                && ((!strict && fast_blob_read()) || bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]);
             if whole {
                 Found::Blob(BlobBytes::Owned { buf: bytes, start: HEADER })
             } else {
                 if let Some(key) = parsed_key
-                    && let Some(index) = store.known.get()
+                    && let Some(index) = index
                 {
                     index.remove(&key);
                 }
@@ -784,7 +804,16 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let mut found = store.map_or(Found::Absent, |store| read(store, name));
+    let mut legacy = false;
+    if matches!(found, Found::Absent)
+        && let Some(store) = store
+        && let Found::Blob(blob) = read_legacy(store, name)
+    {
+        found = Found::Blob(blob);
+        legacy = true;
+    }
+    let (found, replace) = match found {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -796,6 +825,10 @@ fn pipeline_in<T>(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    if legacy && let Some(store) = store {
+                        ADOPTED.fetch_add(1, Relaxed);
+                        keep(store, name, Arc::from(&blob[..]), false);
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -820,7 +853,7 @@ fn pipeline_in<T>(
                              counts line has them by code"
                         );
                     }
-                    (format!("its blob refused: {e}"), true)
+                    (format!("its blob refused: {e}"), !legacy)
                 }
             }
         }
@@ -1086,6 +1119,7 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
+        from_legacy_folder = ADOPTED.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),

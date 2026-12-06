@@ -62,6 +62,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
+    active_translations: std::sync::atomic::AtomicU8,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Whether this compute shader is a DXR structure builder (`XboxBvhBuilder`).
@@ -115,6 +116,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
+                active_translations: std::sync::atomic::AtomicU8::new(0),
                 quad: OnceLock::new(),
                 spilled: OnceLock::new(),
                 quad_mask: OnceLock::new(),
@@ -152,11 +154,16 @@ impl Translated {
 }
 
 impl Shader {
+    fn is_translating(&self) -> bool {
+        self.active_translations.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
+            &self.active_translations,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
@@ -279,6 +286,7 @@ impl Shader {
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
+            &self.active_translations,
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     if self.stage == "pixel" {
@@ -331,7 +339,18 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<'a>(
+    cell: &'a OnceLock<Option<Translated>>,
+    active: &std::sync::atomic::AtomicU8,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&'a Translated> {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    struct Translating<'a>(&'a AtomicU8);
+    impl Drop for Translating<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Relaxed);
+        }
+    }
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -339,6 +358,8 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
+        active.fetch_add(1, Relaxed);
+        let _active = Translating(active);
         init()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -397,6 +418,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
                 hash: format!("{}-quad-mask", first.hash),
                 container: Arc::from([]),
                 translated,
+                active_translations: std::sync::atomic::AtomicU8::new(0),
                 quad: OnceLock::new(),
                 spilled: OnceLock::new(),
                 quad_mask: OnceLock::new(),

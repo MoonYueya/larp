@@ -1487,6 +1487,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        from_legacy_folder = super::blobs::ADOPTED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         skipped_via_index = WARM_SKIPPED.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -1672,14 +1673,30 @@ impl Queue {
         self.requested.push_front(entry.unwrap_or_else(|| p.clone()));
     }
 
+    /// Keep workers from piling up behind the same shader's OnceLock.
+    /// Requested pipelines keep priority. If every candidate is busy,
+    /// take the head anyway; this is a scheduling hint, not a dependency.
+    fn pop_background(&mut self) -> Option<Arc<Pending>> {
+        let first = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        if first.shaders.iter().any(|s| s.is_translating())
+            && let Some(pos) = self.queued.iter().take(31).position(|p| {
+                p.queue_state.load(Ordering::Relaxed) == QUEUED && !p.shaders.iter().any(|s| s.is_translating())
+            })
+        {
+            let ready = self.queued.remove(pos);
+            self.queued.push_front(first);
+            ready
+        } else {
+            Some(first)
+        }
+    }
+
     fn pop(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = requested.or_else(|| self.pop_background())?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -1949,6 +1966,24 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &b));
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &a));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn cold_queue_skips_busy_shader_but_not_requested_or_all_busy_work() {
+        let shader = super::super::shader("vertex", b"queue-convoy-test");
+        shader.active_translations.store(1, Ordering::Relaxed);
+        let busy = Arc::new(Pending::new(vec![shader.clone()], None));
+        let request = Arc::new(Pending::new(vec![shader.clone()], None));
+        let ready = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&busy, QUEUED), Some(true));
+        assert_eq!(queue.push(&ready, QUEUED), Some(true));
+        assert_eq!(queue.push(&request, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &request));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &ready));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &busy));
+        assert!(queue.pop().is_none());
+        shader.active_translations.store(0, Ordering::Relaxed);
     }
 
     #[test]

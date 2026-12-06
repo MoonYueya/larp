@@ -201,10 +201,15 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     assert!(!driver.request(&next_process, BLOB_B, false));
     driver.assert_calls(&[Call::Compiled]);
 
-    for pix in [false, true] {
+    for (pix, (_, legacy)) in [false, true].into_iter().zip(legacy_blobs) {
         let store = disk(&scratch.0, WindowsIdentity { pix, ..A });
+        assert!(
+            !store.on_disk(PSO),
+            "a legacy file is no reason to pass a pipeline over"
+        );
         assert!(!driver.request(&store, BLOB_A, true));
-        driver.assert_calls(&[Call::Compiled]);
+        // Offered to the host, which refuses this one: compiled as before.
+        driver.assert_calls(&[Call::Rejected(legacy), Call::Compiled]);
         await_persistence(&store, BLOB_A);
     }
     for (folder, blob) in legacy_blobs {
@@ -278,4 +283,39 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.request(&store, BLOB_A, false);
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
+}
+
+#[test]
+fn legacy_windows_blob_the_host_accepts_is_kept_in_the_scoped_folder() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    write(&scratch.0.join("blobs"), PSO, BLOB_A, false);
+
+    let a = disk(&scratch.0, A);
+    assert!(
+        !a.on_disk(PSO),
+        "a legacy file is no reason to pass a pipeline over"
+    );
+    assert!(!driver.request(&a, BLOB_A, true), "the warmup creates it");
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    await_persistence(&a, BLOB_A);
+    drop(a);
+
+    let a = disk(&scratch.0, A);
+    assert!(
+        driver.request(&a, BLOB_A, true),
+        "the next start passes it over"
+    );
+    driver.assert_calls(&[]);
+
+    // Another driver refuses the legacy blob: compiled, kept in its own folder.
+    let b = disk(&scratch.0, WindowsIdentity { driver: 20, ..A });
+    assert!(!driver.request(&b, BLOB_B, true));
+    driver.assert_calls(&[Call::Rejected(BLOB_A), Call::Compiled]);
+    await_persistence(&b, BLOB_B);
+    assert_eq!(
+        fs::read(path_of(&scratch.0.join("blobs"), PSO)).unwrap(),
+        [header(BLOB_A).as_slice(), BLOB_A].concat(),
+        "the legacy folder is never written"
+    );
 }
