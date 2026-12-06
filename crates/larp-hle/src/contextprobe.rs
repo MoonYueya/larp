@@ -437,6 +437,19 @@ pub(crate) fn mouse_axis_context_listed() -> Option<bool> {
     }
 }
 
+/// A context of the mouse axes the title asked for (`0x19cfa60`) in the last
+/// `within_us` (0: none). The stick minigame's HUD may be set up in the frame
+/// of its request, before the next tick sees the context on top of its slot
+/// (measured: asked at frame 4568, on top at 4569, no icon swapped).
+pub(crate) fn mouse_axis_context_asked(within_us: u64) -> u32 {
+    let now = now_us();
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked
+        .iter()
+        .find(|&(&h, a)| now.saturating_sub(a.at_us) <= within_us && is_mouse_axis_context(h))
+        .map_or(0, |(&h, _)| h)
+}
+
 /// A stick minigame whose mouse axes the title reads as the stick's POSITION
 /// is on (`keymap_mouse_axes.tsv`, 4th column `posicao`): that context, from
 /// the slots' tops at the tick or the title's list (0: none).
@@ -513,6 +526,28 @@ static TICK_AXIS: AtomicU32 = AtomicU32::new(0);
 static TICK_POSITION: AtomicU32 = AtomicU32::new(0);
 /// The position context in the title's list (0: none).
 static LIST_POSITION: AtomicU32 = AtomicU32::new(0);
+/// Every slot's top context at the last tick, lowest slot first.
+static TICK_TOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The contexts on now, the most specific first: those asked for
+/// (`0x19cfa60`) in the last `within_us`, then the slots' tops at the last
+/// tick from the highest slot down (slot 0 holds `OnFoot`/`InVehicle`).
+pub(crate) fn contexts_now(within_us: u64) -> Vec<u32> {
+    let now = now_us();
+    let mut out: Vec<u32> = ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, a)| now.saturating_sub(a.at_us) <= within_us)
+        .map(|(&h, _)| h)
+        .collect();
+    for &h in TICK_TOPS.lock().unwrap_or_else(|e| e.into_inner()).iter().rev() {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
 
 /// Rule (a): a script menu context ([`is_menu_context`]); rule (b): the
 /// `ActionContext` of a UI menu input context (`crate::inputrules::ui_menu_context`).
@@ -546,6 +581,7 @@ pub(crate) fn tick() {
         // SAFETY: the title's function (bytes compared at install), its lock held.
         let top = unsafe { std::mem::transmute::<usize, ContextTopFn>(base + CONTEXT_TOP) };
         let (mut menu, mut axis, mut position) = (0u64, 0u32, 0u32);
+        let mut tops = Vec::new();
         for slot in 0..slots {
             let mut out = 0u32;
             // SAFETY: as above, a slot the title made.
@@ -553,6 +589,7 @@ pub(crate) fn tick() {
             if out == 0 {
                 continue;
             }
+            tops.push(out);
             if menu == 0 {
                 let kind = menu_top_kind(out);
                 if kind != 0 {
@@ -566,6 +603,7 @@ pub(crate) fn tick() {
                 position = out;
             }
         }
+        *TICK_TOPS.lock().unwrap_or_else(|e| e.into_inner()) = tops;
         (menu, axis, position)
     });
     TICK_READ.store(true, Ordering::Relaxed);
@@ -908,6 +946,12 @@ fn on_text(on: &[On]) -> String {
         return "none".to_owned();
     }
     on.iter().map(|o| format!("{}[{}]", label(o.hash), how_text(o.how))).collect::<Vec<_>>().join(" ")
+}
+
+/// The contexts on now (rule R1), `None` while not read (no mapper hook).
+pub(crate) fn active_contexts() -> Option<Vec<u32>> {
+    let state = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    state.on.as_ref().map(|on| on.iter().map(|o| o.hash).collect())
 }
 
 /// Rule R2 now: `None` = not known (fall back to the cursor contexts),

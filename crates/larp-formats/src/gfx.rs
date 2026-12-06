@@ -120,6 +120,20 @@ pub struct ShapeBody {
     bytes: Vec<u8>,
 }
 
+impl ShapeBody {
+    /// The id of the shape it defines.
+    #[must_use]
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// The tag's body, the id first: what a new `DefineShape3` tag holds.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// What one placement tag does at its depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {

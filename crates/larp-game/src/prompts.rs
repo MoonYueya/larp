@@ -5,13 +5,24 @@
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
+//! of the buttons as a PlayStation pad's symbols. A key cap of a mouse
+//! button, the wheel or the mouse's movement shows a picture of a mouse
+//! ([`mouse`], unless `LARP_PROMPT_MOUSE_ICONS=0`). [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Prompts do not follow rebinding or a device change,
 //! and the title's animated prompts keep their own pictures.
+//!
+//! With `LARP_PROMPT_ICONS=native` ([`native_requested`]) the movie also
+//! gets an icon of its own for each key and mouse source of the title
+//! (`KEY_*` = icon `0x100 + virtual key`, `MOUSE_*` = `0x200 + n`; [`native`],
+//! [`native_icon`]), and `larp_hle::prompticons` has the title pick them
+//! from the action's own sources while the keyboard and mouse are in use;
+//! the pad's icons keep the pad's pictures ([`Style::Stock`] or
+//! [`Style::PlayStation`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -25,6 +36,9 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse;
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows hook adds icons"))]
+mod native;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -34,6 +48,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The title's own pad pictures, unchanged: for the native key icons
+    /// ([`native_requested`]), which are added beside them.
+    Stock,
 }
 
 impl Style {
@@ -50,6 +67,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Stock => read_icons(movie).map(|_| movie.to_vec()),
         }
     }
 }
@@ -150,6 +168,17 @@ const LABEL_MARGIN_TWIPS: i32 = 250;
 const TALLEST_ROW_TWIPS: f64 = 640.0;
 /// The distance between a label's two rows, in ems.
 const ROW_EMS: f64 = 1.05;
+/// The round cap of the mouse's icons and of the stick keys' combined icons,
+/// as the title's own round buttons (`Main_Button_17/26/30`, sprites
+/// 147/135/20 of `input_icons.gfx`: a white disc 30..1250, a black ring of
+/// 60 twips at 0..1280, a black glyph about 510 twips tall): the disc's radius, the
+/// ring's inner and outer radii (around the cell's middle).
+const ROUND_DISC_TWIPS: i32 = 610;
+const ROUND_RING_TWIPS: [i32; 2] = [580, 640];
+/// In the round cap: how tall a mouse picture is drawn, and the radius the
+/// corners of a label's box stay inside (clear of the ring).
+const ROUND_MOUSE_TWIPS: f64 = 620.0;
+const ROUND_LABEL_RADIUS_TWIPS: f64 = 500.0;
 
 const WHITE: [u8; 4] = [0xFF; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
@@ -166,19 +195,63 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
+/// Stand-ins for the wheel's two turns among the virtual keys of
+/// [`use_bound_keys`]: codes Windows reserves and no key sends, so that the
+/// bindings can name the wheel where it presses a control.
+pub const WHEEL_UP_KEY: u8 = 0x0A;
+pub const WHEEL_DOWN_KEY: u8 = 0x0B;
+
+/// The label of a mouse picture ([`mouse`]): the wheel turned either way,
+/// and the mouse moved.
+const WHEEL_LABEL: &str = "\u{E107}";
+const MOVE_LABEL: &str = "\u{E108}";
+
+/// Whether the mouse's buttons, wheel and movement are drawn as pictures
+/// of a mouse ([`mouse`]), as the PC prompts of the studio's other title
+/// show them, or named in text ("LMB"): `LARP_PROMPT_MOUSE_ICONS=0` names
+/// them. Read once.
+pub fn mouse_icons() -> bool {
+    static MOUSE_ICONS: OnceLock<bool> = OnceLock::new();
+    *MOUSE_ICONS.get_or_init(|| {
+        let value = std::env::var("LARP_PROMPT_MOUSE_ICONS").unwrap_or_default();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" => false,
+            // Unset: with the native icons only; the key caps of
+            // `LARP_PROMPTS=keys` stay as they were.
+            _ => native_requested(),
+        }
+    })
+}
+
 /// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
+#[cfg(test)]
 fn key_label(virtual_key: u8) -> Option<&'static str> {
+    key_label_with(virtual_key, mouse_icons())
+}
+
+/// [`key_label`], the mouse drawn as pictures when `mouse_icons`. Mouse
+/// buttons (virtual keys 1, 2, 4, 5 and 6), the wheel's stand-ins and the
+/// modifiers are there for the mouse and keyboard bindings
+/// ([`use_bound_keys`]); the stand-in pad binds none of them.
+fn key_label_with(virtual_key: u8, mouse_icons: bool) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
+        0x01 if mouse_icons => "\u{E100}",
+        0x02 if mouse_icons => "\u{E101}",
+        0x04 if mouse_icons => "\u{E102}",
+        0x05 if mouse_icons => "\u{E103}",
+        0x06 if mouse_icons => "\u{E104}",
+        WHEEL_UP_KEY if mouse_icons => "\u{E105}",
+        WHEEL_DOWN_KEY if mouse_icons => "\u{E106}",
         0x01 => "LMB",
         0x02 => "RMB",
         0x04 => "MMB",
         0x05 => "M4",
         0x06 => "M5",
+        WHEEL_UP_KEY => "MW\u{2191}",
+        WHEEL_DOWN_KEY => "MW\u{2193}",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
@@ -242,33 +315,467 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// keeps its gamepad picture, but for the right stick, which is the mouse,
+/// and the wheel's left and right ([`labels_for`]) while [`mouse_icons`].
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons())
 }
 
+/// The key a control shows first when it is among the control's bound keys:
+/// A confirms, so its prompt names Enter rather than Shift (sprint), which
+/// the bindings list before it.
+const PREFERRED_KEYS: &[(PadControl, u8)] = &[(PadControl::A, VK_RETURN)];
+
 /// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
+/// its preferred key ([`PREFERRED_KEYS`]) when bound, else the first of its
+/// keys that has a label; without, the stand-in pad's key.
+///
+/// With the bound keys and `mouse_icons`, the mouse stands in where the
+/// bindings name no key: the right stick's directions are the mouse moved,
+/// and a prompt for the pad's left and right together, which the wheel
+/// turns (`gameinput::mouse`), is the wheel. One mouse picture is drawn
+/// once, however many controls it stands for.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
+    mouse_icons: bool,
 ) -> Option<Vec<&'static str>> {
-    controls
+    use PadControl as C;
+    if bound.is_some() && mouse_icons && controls == [C::Left, C::Right] {
+        return Some(vec![WHEEL_LABEL]);
+    }
+    let label = |key: u8| key_label_with(key, mouse_icons);
+    let mut labels: Vec<&'static str> = controls
         .iter()
         .map(|&control| match bound {
-            Some(bound) => bound
-                .iter()
-                .filter(|(bound_to, _)| *bound_to == control)
-                .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+            Some(bound) => {
+                let keys = || {
+                    bound
+                        .iter()
+                        .filter(move |(bound_to, _)| *bound_to == control)
+                        .flat_map(|(_, keys)| keys.iter().copied())
+                };
+                // The preferred key only with the mouse pictures (the native
+                // icons' key caps); otherwise the first bound key, as before.
+                let preferred = PREFERRED_KEYS
+                    .iter()
+                    .filter(|_| mouse_icons)
+                    .filter(|&&(wanted, key)| wanted == control && keys().any(|bound| bound == key))
+                    .map(|&(_, key)| key);
+                let moved = matches!(
+                    control,
+                    C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight
+                );
+                preferred
+                    .chain(keys())
+                    .find_map(label)
+                    .or_else(|| (mouse_icons && moved).then_some(MOVE_LABEL))
+            }
+            None => label(fallback_key(control)),
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    if labels.len() > 1
+        && labels.iter().all(|&shown| shown == labels[0])
+        && labels[0].chars().all(mouse::is_mouse)
+    {
+        labels.truncate(1);
+    }
+    Some(labels)
+}
+
+// ---------------------------------------------------------------------------
+// Native key icons (`LARP_PROMPT_ICONS=native`).
+// ---------------------------------------------------------------------------
+
+/// Whether the icon movie gets icons of its own for the title's key and
+/// mouse sources, which `larp_hle::prompticons` has the title pick while
+/// the keyboard and mouse are in use: `LARP_PROMPT_ICONS=native`. Read once.
+pub fn native_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_PROMPT_ICONS").unwrap_or_default();
+        matches!(value.trim().to_ascii_lowercase().as_str(), "native" | "1" | "on")
+    })
+}
+
+/// The first icon number of the keys (`KEY_*`: the virtual key is added)
+/// and of the mouse (`MOUSE_*`: the source's place after `MOUSE_LEFT`).
+pub const KEY_ICONS: u32 = 0x100;
+pub const MOUSE_ICONS: u32 = 0x200;
+/// The title's mouse sources: `MOUSE_LEFT` (0x1000) to `MOUSE_Y` (0x100b).
+const MOUSE_SOURCE: u32 = 0x1000;
+const MOUSE_SOURCES: u32 = 12;
+/// The title's pad sources with an icon of one button: `PAD_LUP` to `PAD_START`.
+const PAD_SOURCE: u32 = 0x3000;
+
+/// The icon number of a source parameter of the title (`KEY_*` 0..=0xff,
+/// `MOUSE_*` 0x1000..=0x100b), whether the movie has it or not.
+pub fn native_number(param: u32) -> Option<u32> {
+    match param {
+        0..=0xFF => Some(KEY_ICONS + param),
+        MOUSE_SOURCE..0x100C => Some(MOUSE_ICONS + param - MOUSE_SOURCE),
+        _ => None,
+    }
+}
+
+/// The virtual key (or wheel stand-in) [`key_label_with`] names a mouse
+/// source by.
+fn mouse_key(param: u32) -> Option<u8> {
+    Some(match param {
+        0x1000 => 0x01,
+        0x1001 => 0x02,
+        0x1002 => 0x04,
+        0x1003 => 0x05,
+        0x1004 => 0x06,
+        0x1008 => WHEEL_UP_KEY,
+        0x1009 => WHEEL_DOWN_KEY,
+        _ => return None,
+    })
+}
+
+/// What the icon of a source parameter shows: the key's name as a key cap
+/// shows it, or a mouse picture ([`mouse_icons`]). `None` for a source
+/// without one (the extra mouse buttons 3 to 5, keys without a name).
+pub fn native_label(param: u32) -> Option<&'static str> {
+    const NUMPAD: [&str; 10] = ["Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9"];
+    let mouse = mouse_icons();
+    match param {
+        0x100A | 0x100B => Some(if mouse { MOVE_LABEL } else { "Mouse" }),
+        MOUSE_SOURCE..0x100C => key_label_with(mouse_key(param)?, mouse),
+        // Not keys of the title's table: the mouse's virtual keys and the
+        // wheel's stand-ins.
+        0x01..=0x07 | 0x0A | 0x0B => None,
+        0x13 => Some("Pause"),
+        0x2C => Some("PrtSc"),
+        0x60..=0x69 => NUMPAD.get(usize::try_from(param - 0x60).ok()?).copied(),
+        0x6A => Some("Num*"),
+        0x6B => Some("Num+"),
+        0x6D => Some("Num-"),
+        0x6E => Some("Num."),
+        0x6F => Some("Num/"),
+        0x90 => Some("NumLk"),
+        0x91 => Some("ScrLk"),
+        0xBA => Some(";"),
+        0xBB => Some("="),
+        0xBC => Some(","),
+        0xBD => Some("-"),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        0xC0 => Some("`"),
+        0xDB => Some("["),
+        0xDC => Some("\\"),
+        0xDD => Some("]"),
+        0xDE => Some("'"),
+        0xFD => Some("Num\u{21B5}"),
+        // Esc as the pause actions get it outside the menus (larp-hle's
+        // `keymap::KEY_ESC_GAME`: an unassigned virtual key).
+        0xE8 => Some("Esc"),
+        0..=0xFF => key_label_with(u8::try_from(param).ok()?, mouse),
+        _ => None,
+    }
+}
+
+/// The native icon numbers the movie was given (bits of `0x100..0x400`:
+/// keys, mouse, combined).
+static NATIVE_DRAWN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+fn drawn(number: u32) -> bool {
+    drawn_bit(number).is_some_and(|(word, bit)| NATIVE_DRAWN[word].load(Ordering::Relaxed) & bit != 0)
+}
+
+/// The first icon number of the combined icons: the keys of one axis
+/// action in one cap (`W` over `A S D`, `\u{2190} \u{2192}`, the mouse
+/// moved), as the title's own combined pad icons 10 and 11 (`0x22d9860`).
+pub const COMBO_ICONS: u32 = 0x300;
+const MOST_COMBOS: usize = 0x100;
+/// Between the keys of a combined icon.
+const THIN_SPACE: char = '\u{2009}';
+
+/// The key sets of the combined icons, each in the order up, left, down,
+/// right of the axis it moves (for icon `COMBO_ICONS + index`).
+static COMBOS: OnceLock<Vec<Vec<u32>>> = OnceLock::new();
+
+/// The combined icons always drawn: the arrows, WASD, and the mouse moved
+/// (`MOUSE_X` with `MOUSE_Y`).
+fn default_combos() -> Vec<Vec<u32>> {
+    vec![
+        vec![0x26, 0x25, 0x28, 0x27],
+        vec![0x25, 0x27],
+        vec![0x26, 0x28],
+        vec![0x57, 0x41, 0x53, 0x44],
+        vec![0x41, 0x44],
+        vec![0x57, 0x53],
+        vec![0x100A, 0x100B],
+    ]
+}
+
+/// Has the icon movie get a combined icon for each key set too (2 to 4
+/// keys in the order up, left, down, right: the axis bindings of the
+/// per-action key table), besides the default ones. Called before the movie
+/// is drawn; `false` when sets were given already.
+pub fn use_native_combos(combos: Vec<Vec<u32>>) -> bool {
+    let mut all = default_combos();
+    for combo in combos {
+        if (2..=4).contains(&combo.len()) && !all.contains(&combo) && all.len() < MOST_COMBOS {
+            all.push(combo);
+        }
+    }
+    COMBOS.set(all).is_ok()
+}
+
+fn combos() -> &'static [Vec<u32>] {
+    COMBOS.get_or_init(default_combos)
+}
+
+/// The drawn combined icon whose keys are all among `params` (the one of
+/// most keys), with its keys.
+pub fn native_combo(params: &[u32]) -> Option<(u32, &'static [u32])> {
+    combos()
+        .iter()
+        .enumerate()
+        .filter(|(_, keys)| keys.iter().all(|key| params.contains(key)))
+        .filter_map(|(index, keys)| {
+            let number = COMBO_ICONS + u32::try_from(index).ok()?;
+            drawn(number).then_some((number, keys.as_slice()))
+        })
+        .max_by_key(|(_, keys)| keys.len())
+}
+
+/// The rows a combined icon shows: the mouse moved once; four keys as a
+/// cross (up over left, down, right); else one row.
+fn combo_rows(texts: &[&str]) -> (Vec<String>, bool) {
+    let thin = THIN_SPACE.to_string();
+    let mouse_only = texts.iter().flat_map(|text| text.chars()).all(mouse::is_mouse);
+    if mouse_only {
+        let mut unique: Vec<&str> = Vec::new();
+        for text in texts {
+            if !unique.contains(text) {
+                unique.push(text);
+            }
+        }
+        return (vec![unique.concat()], true);
+    }
+    match texts {
+        [up, rest @ ..] if texts.len() == 4 => (vec![(*up).to_owned(), rest.join(&thin)], false),
+        _ => (vec![texts.join(&thin)], false),
+    }
+}
+
+fn drawn_bit(number: u32) -> Option<(usize, u64)> {
+    let at = usize::try_from(number.checked_sub(KEY_ICONS)?).ok()?;
+    (at < 64 * NATIVE_DRAWN.len()).then(|| (at / 64, 1u64 << (at % 64)))
+}
+
+/// The icon of a source parameter of the title, when the icon movie the
+/// title loaded has it ([`native_requested`]).
+pub fn native_icon(param: u32) -> Option<u32> {
+    let number = native_number(param)?;
+    let (word, bit) = drawn_bit(number)?;
+    (NATIVE_DRAWN[word].load(Ordering::Relaxed) & bit != 0).then_some(number)
+}
+
+/// What a combined or single native icon shows, for the logs (mouse
+/// pictures named).
+pub fn native_icon_text(number: u32) -> String {
+    let name = |param: u32| {
+        native_label(param).map_or_else(
+            || format!("{param:#x}"),
+            |text| if text.chars().all(mouse::is_mouse) { "mouse picture".to_owned() } else { text.to_owned() },
+        )
+    };
+    if number >= COMBO_ICONS {
+        let keys = usize::try_from(number - COMBO_ICONS).ok().and_then(|at| combos().get(at));
+        return keys.map_or_else(String::new, |keys| keys.iter().map(|&k| name(k)).collect::<Vec<_>>().join(" "));
+    }
+    let param = if number >= MOUSE_ICONS { MOUSE_SOURCE + number - MOUSE_ICONS } else { number - KEY_ICONS };
+    name(param)
+}
+
+/// The pad control a pad source parameter of the title (`PAD_LUP` ..
+/// `PAD_START`) is (table `0x619d170` of Series 1.0.2.1, study §1.4).
+fn pad_control(param: u32) -> Option<PadControl> {
+    use PadControl as C;
+    const CONTROLS: [PadControl; 16] = [
+        C::Up, C::Right, C::Down, C::Left, C::Y, C::B, C::A, C::X,
+        C::LeftShoulder, C::LeftTrigger, C::LeftStick, C::RightShoulder, C::RightTrigger, C::RightStick,
+        C::View, C::Menu,
+    ];
+    CONTROLS.get(usize::try_from(param.checked_sub(PAD_SOURCE)?).ok()?).copied()
+}
+
+/// The title's source parameter a virtual key of the stand-in pad's binds is.
+fn key_param(virtual_key: u8) -> u32 {
+    match virtual_key {
+        0x01 => 0x1000,
+        0x02 => 0x1001,
+        0x04 => 0x1002,
+        0x05 => 0x1003,
+        0x06 => 0x1004,
+        WHEEL_UP_KEY => 0x1008,
+        WHEEL_DOWN_KEY => 0x1009,
+        key => u32::from(key),
+    }
+}
+
+/// While the stand-in pad still binds keys (until step N5): the icon of the
+/// first key it binds to a pad source (preferred key first, as the key caps
+/// pick it), when the movie has that icon; with the key's source parameter.
+pub fn virtual_pad_icon(pad_param: u32) -> Option<(u32, u32)> {
+    let control = pad_control(pad_param)?;
+    let keys: Vec<u8> = match BOUND_KEYS.get() {
+        Some(bound) => {
+            let all = bound
+                .iter()
+                .filter(|(to, _)| *to == control)
+                .flat_map(|(_, keys)| keys.iter().copied())
+                .collect::<Vec<_>>();
+            PREFERRED_KEYS
+                .iter()
+                .filter(|&&(wanted, key)| wanted == control && all.contains(&key))
+                .map(|&(_, key)| key)
+                .chain(all.iter().copied())
+                .collect()
+        }
+        None => vec![fallback_key(control)],
+    };
+    keys.into_iter()
+        .map(key_param)
+        .find_map(|param| Some((native_icon(param)?, param)))
+}
+
+/// `movie` (the icon movie, as the style drew it) with an icon of its own
+/// for each key and mouse source that has a label ([`native_label`]) whose
+/// characters `glyph` (or the mouse pictures) has; the count added.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows hook adds icons"))]
+pub(crate) fn add_native_icons(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<(Vec<u8>, usize), &'static str> {
+    let mut asked = HashSet::new();
+    let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    glyphs.insert(
+        THIN_SPACE,
+        Glyph {
+            contours: Vec::new(),
+            advance_ems: 0.3,
+        },
+    );
+    let mut ask = |text: &str, glyphs: &mut HashMap<char, Glyph>| {
+        for character in text.chars() {
+            if asked.insert(character) {
+                let found = if mouse::is_mouse(character) { mouse::glyph(character) } else { glyph(character) };
+                if let Some(found) = found {
+                    glyphs.insert(character, found);
+                }
+            }
+        }
+    };
+    let mut icons = Vec::new();
+    for param in (0..=0xFF).chain(MOUSE_SOURCE..MOUSE_SOURCE + MOUSE_SOURCES) {
+        let (Some(number), Some(text)) = (native_number(param), native_label(param)) else {
+            continue;
+        };
+        ask(text, &mut glyphs);
+        // A mouse picture is round (the title's stick and face buttons); a
+        // key keeps its square cap.
+        let round = text.chars().all(mouse::is_mouse);
+        let Some(label) = label_in(&[text], &glyphs, round) else {
+            continue;
+        };
+        icons.push(capped(number, round, label));
+    }
+    for (index, keys) in combos().iter().enumerate() {
+        let Some(texts) = keys.iter().map(|&key| native_label(key)).collect::<Option<Vec<&str>>>() else {
+            continue;
+        };
+        let (rows, mouse_only) = combo_rows(&texts);
+        for row in &rows {
+            ask(row, &mut glyphs);
+        }
+        let round = round_combo(index, keys, mouse_only);
+        let (Ok(index), Some(label)) = (u32::try_from(index), label_rows(&rows, &glyphs, mouse_only, round)) else {
+            continue;
+        };
+        icons.push(capped(COMBO_ICONS + index, round, label));
+    }
+    let (out, added) = native::add_icons(movie, &icons)?;
+    for number in &added {
+        if let Some((word, bit)) = drawn_bit(*number) {
+            NATIVE_DRAWN[word].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    Ok((out, added.len()))
+}
+
+/// Whether a combined icon gets the round cap: the mouse moved (`0x306`),
+/// and the four keys of a whole stick other than the arrows (`0x303` WASD,
+/// and a stick the user moved to other keys: what the stick minigames' HUD
+/// shows for the left stick, larp-hle's `prompticons`). The arrows and the
+/// two-key halves keep the keys' square.
+fn round_combo(index: usize, keys: &[u32], mouse_only: bool) -> bool {
+    mouse_only || (keys.len() == 4 && index != 0)
+}
+
+/// A new icon: the white cap (round or square) under the black label, the
+/// round one with the title's black ring in the label's shape.
+fn capped(number: u32, round: bool, label: Vec<Contour>) -> native::NewIcon {
+    if round {
+        let mut black = round_ring();
+        black.extend(label);
+        native::NewIcon {
+            number,
+            cap: vec![circle(ROUND_DISC_TWIPS, true)],
+            label: black,
+        }
+    } else {
+        native::NewIcon {
+            number,
+            cap: vec![cap()],
+            label,
+        }
+    }
+}
+
+/// A circle round the cell's middle, of 8 quadratic arcs: clockwise on the
+/// screen (y down) for a filled contour, the other way for a hole.
+fn circle(radius: i32, clockwise: bool) -> Contour {
+    let middle = f64::from(CELL_TWIPS) / 2.0;
+    let r = f64::from(radius);
+    // The control point of a 45-degree arc: on its middle line, at r / cos 22.5.
+    let reach = r / std::f64::consts::FRAC_PI_8.cos();
+    // Inside the cell by construction, so the conversion keeps the value.
+    #[expect(clippy::cast_possible_truncation, reason = "a position inside one icon cell")]
+    let at = |radius: f64, angle: f64| Point {
+        x: (middle + radius * angle.cos()).round() as i32,
+        y: (middle + radius * angle.sin()).round() as i32,
+    };
+    let step = if clockwise { std::f64::consts::FRAC_PI_4 } else { -std::f64::consts::FRAC_PI_4 };
+    let start = at(r, 0.0);
+    let mut edges: Vec<Edge> = (0..8)
+        .map(|k| {
+            let from = f64::from(k) * step;
+            Edge::Curve {
+                control: at(reach, from + step / 2.0),
+                to: at(r, from + step),
+            }
+        })
+        .collect();
+    // The last arc ends exactly where the circle starts (closed).
+    if let Some(Edge::Curve { to, .. }) = edges.last_mut() {
+        *to = start;
+    }
+    Contour { start, edges }
+}
+
+/// The title's black ring of the round buttons: the outer circle filled,
+/// the inner one a hole.
+fn round_ring() -> Vec<Contour> {
+    let [inner, outer] = ROUND_RING_TWIPS;
+    vec![circle(outer, true), circle(inner, false)]
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -298,11 +805,28 @@ fn cap() -> Contour {
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
 /// in two rows of two keys for four. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
+    label_in(keys, glyphs, false)
+}
+
+/// [`label`], for the `round` cap ([`capped`]) or the square one.
+fn label_in(keys: &[&str], glyphs: &HashMap<char, Glyph>, round: bool) -> Option<Vec<Contour>> {
     let rows: Vec<String> = if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
     } else {
         vec![keys.concat()]
     };
+    // A label of mouse pictures alone fills the room: no letter beside it
+    // to match.
+    let mouse_only = keys.iter().flat_map(|key| key.chars()).all(mouse::is_mouse);
+    label_rows(&rows, glyphs, mouse_only, round)
+}
+
+/// `rows` of text placed in the cell, each row centred, from `glyphs`; as
+/// large as the room allows when `mouse_only`, else no taller than
+/// [`TALLEST_ROW_TWIPS`] a row. In the `round` cap the mouse is
+/// [`ROUND_MOUSE_TWIPS`] tall and the label's box stays inside
+/// [`ROUND_LABEL_RADIUS_TWIPS`]. `None` when a character has no glyph.
+fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool, round: bool) -> Option<Vec<Contour>> {
     // Each row's contours, x from the row's start, y down from the first
     // row's baseline.
     let mut placed: Vec<Vec<Contour<EmPoint>>> = Vec::new();
@@ -346,9 +870,18 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         return None;
     }
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
-    let scale = (room / widest)
+    let tallest = match (mouse_only, round) {
+        (true, true) => ROUND_MOUSE_TWIPS,
+        (true, false) => room,
+        (false, _) => TALLEST_ROW_TWIPS,
+    };
+    let mut scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(tallest / tallest_row);
+    if round {
+        // The box's corners inside the ring.
+        scale = scale.min(ROUND_LABEL_RADIUS_TWIPS / (widest / 2.0).hypot((bottom - top) / 2.0));
+    }
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -493,7 +1026,7 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 }
 
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// outlines, and the mouse pictures' own ([`mouse::glyph`]).
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -503,6 +1036,14 @@ pub(crate) fn key_caps(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
+    // The mouse pictures are drawn here; no font is asked for them.
+    let glyph = |character: char| {
+        if mouse::is_mouse(character) {
+            mouse::glyph(character)
+        } else {
+            glyph(character)
+        }
+    };
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -1059,13 +1600,31 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        // A names Enter, its preferred key, though Shift comes first.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true), Some(vec!["\u{21B5}"]));
+        let shift_only = vec![(PadControl::A, vec![0x10])];
+        assert_eq!(labels_for(Some(&shift_only), &[PadControl::A], true), Some(vec!["Shift"]));
+        // The left mouse button: its picture, or its name without pictures.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true), Some(vec!["\u{E100}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true), Some(vec!["Space", "5"]));
+        // Not bound (the right stick is the mouse): the mouse moved, once for
+        // all four directions; without pictures the gamepad picture stays.
+        let look = [PadControl::RightStickUp, PadControl::RightStickLeft, PadControl::RightStickDown, PadControl::RightStickRight];
+        assert_eq!(labels_for(Some(&bound), &look, true), Some(vec!["\u{E108}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp], false), None);
+        // The pad's left and right together are the wheel.
+        let sides = vec![(PadControl::Left, vec![0x25]), (PadControl::Right, vec![0x27])];
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], true), Some(vec!["\u{E107}"]));
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], false), Some(vec!["\u{2190}", "\u{2192}"]));
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::A], true), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::RightStickUp], true), Some(vec!["I"]));
+        // Every mouse label has a picture.
+        for key in [0x01, 0x02, 0x04, 0x05, 0x06, super::WHEEL_UP_KEY, super::WHEEL_DOWN_KEY] {
+            let shown = super::key_label_with(key, true).unwrap();
+            assert!(shown.chars().all(|c| super::mouse::glyph(c).is_some()), "{key}");
+        }
     }
 
     fn line(x: i32, y: i32) -> Edge {
@@ -1132,6 +1691,66 @@ mod tests {
     fn a_label_with_a_character_without_a_glyph_is_not_drawn() {
         assert_eq!(label(&["A", "B"], &squares("A")), None);
         assert_eq!(label(&[], &squares("A")), None);
+    }
+
+    #[test]
+    fn a_combined_icon_is_a_cross_of_four_keys_a_row_of_two_or_the_mouse_once() {
+        use super::{MOVE_LABEL, combo_rows};
+        assert_eq!(combo_rows(&["W", "A", "S", "D"]), (vec!["W".to_owned(), "A\u{2009}S\u{2009}D".to_owned()], false));
+        assert_eq!(combo_rows(&["\u{2190}", "\u{2192}"]), (vec!["\u{2190}\u{2009}\u{2192}".to_owned()], false));
+        assert_eq!(combo_rows(&[MOVE_LABEL, MOVE_LABEL]), (vec![MOVE_LABEL.to_owned()], true));
+    }
+
+    /// The round cap: a white disc, and in the black label the ring (outer
+    /// circle, inner hole) around a mouse picture kept inside it.
+    #[test]
+    fn mouse_pictures_and_the_stick_keys_get_the_round_cap() {
+        use super::{CELL_TWIPS, ROUND_LABEL_RADIUS_TWIPS, ROUND_RING_TWIPS, capped, circle, label_in, mouse, round_combo};
+        let middle = CELL_TWIPS / 2;
+        for (radius, clockwise) in [(610, true), (580, false)] {
+            let c = circle(radius, clockwise);
+            assert!(matches!(c.edges.last(), Some(Edge::Curve { to, .. }) if *to == c.start));
+            for p in c.points() {
+                let r = f64::from(p.x - middle).hypot(f64::from(p.y - middle));
+                // End points on the circle, control points just outside it.
+                assert!(r >= f64::from(radius) - 1.0 && r <= f64::from(radius) * 1.09, "{r}");
+            }
+        }
+        let glyphs: HashMap<char, Glyph> = [(mouse::MOVE, mouse::glyph(mouse::MOVE).unwrap())].into();
+        let text = mouse::MOVE.to_string();
+        let label = label_in(&[text.as_str()], &glyphs, true).unwrap();
+        for p in label.iter().flat_map(Contour::points) {
+            let r = f64::from(p.x - middle).hypot(f64::from(p.y - middle));
+            assert!(r <= ROUND_LABEL_RADIUS_TWIPS + 1.0, "{r}");
+        }
+        let icon = capped(0x20a, true, label.clone());
+        assert_eq!(icon.cap.len(), 1);
+        assert_eq!(icon.label.len(), label.len() + 2);
+        assert_eq!(icon.label[0], circle(ROUND_RING_TWIPS[1], true));
+        assert_eq!(icon.label[1], circle(ROUND_RING_TWIPS[0], false));
+        // The mouse moved and WASD are round; the arrows and halves are not.
+        assert!(round_combo(6, &[0x100A, 0x100B], true));
+        assert!(round_combo(3, &[0x57, 0x41, 0x53, 0x44], false));
+        assert!(!round_combo(0, &[0x26, 0x25, 0x28, 0x27], false));
+        assert!(!round_combo(4, &[0x41, 0x44], false));
+    }
+
+    /// Writes the icon movie with our icons for a look outside the title:
+    /// `LARP_ICONS_GFX_IN` (the title's `input_icons.gfx`) to
+    /// `LARP_ICONS_GFX_OUT`, with the system font the hook falls back to.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the title's input_icons.gfx (LARP_ICONS_GFX_IN / _OUT)"]
+    fn write_the_icon_movie_for_a_look() {
+        let (Ok(input), Ok(output)) = (std::env::var("LARP_ICONS_GFX_IN"), std::env::var("LARP_ICONS_GFX_OUT")) else {
+            return;
+        };
+        let movie = std::fs::read(input).unwrap();
+        let fonts = super::font::Fonts::open();
+        let glyph = |character| fonts.glyph(character);
+        let (out, added) = super::add_native_icons(&movie, &glyph).unwrap();
+        std::fs::write(output, out).unwrap();
+        assert!(added > 0);
     }
 
     #[test]
