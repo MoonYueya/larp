@@ -276,6 +276,14 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// A pad of the host (XInput or PlayStation; not the keyboard's stand-in)
+/// pressed something in the last ~0.3 s: `crate::lastinput` tells a real
+/// pad from the stand-in pad's echo of the keyboard and mouse.
+pub(crate) fn host_pad_recent() -> bool {
+    let now = now();
+    ACTIVITY.0.iter().any(|until| now < until.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
@@ -1862,40 +1870,35 @@ mod host {
         if !focused() {
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        down.into_iter()
+            .map(|vk| KeyState {
+                // SAFETY: plain query.
+                scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
+                virtual_key: vk,
+                // shortcut: no characters (code point 0);
+                // the title reads scan codes and virtual keys only.
+                ..Default::default()
+            })
+            .collect()
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
-
-            assert_eq!(
-                keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
-                [b'A', b'B', b'Z']
-            );
-            assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+    /// With the native keyboard (`LARP_NATIVE_KBM=1`; otherwise the scan code
+    /// as `MapVirtualKeyW` gives it), the scan code with the `0xE0` prefix for
+    /// the keys that only exist extended (the arrows, Insert/Delete, Home/End,
+    /// Page Up/Down, the right Ctrl/Alt, the Windows keys, Apps, Numpad /).
+    /// `MapVirtualKeyW` gives the arrows and the block above them without it
+    /// (the numeric keypad's scan codes), and the title's keyboard (`0x43a1f60`,
+    /// build 1.0.2.1) makes a virtual key 0x21..0x2e whose scan code lacks the
+    /// prefix (`0x43a20a0`: `(scan & 0xe000) == 0xe000`) into the keypad's
+    /// key: the arrows reached the mapper as `KEY_NUMPAD8/2/4/6`. Enter keeps
+    /// the main Enter's code (extended it would be `KEY_NUMPADENTER`).
+    pub(super) fn extended_scan(vk: u8, scan: u32) -> u32 {
+        let extended = matches!(vk, 0x21..=0x28 | 0x2d | 0x2e | 0x5b..=0x5d | 0x6f | 0xa3 | 0xa5);
+        if extended && scan & 0xff != 0 && crate::nativekbm::requested() {
+            0xe000 | (scan & 0xff)
+        } else {
+            scan
         }
-    }
-
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

@@ -2,7 +2,8 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! its own; and a mouse pointer where a [`PointerSource`] says
+//! (`larp_hle::menucursor`, `LARP_MENU_CURSOR_DRAW`), over them.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -20,7 +21,7 @@ mod painted;
 pub mod panels;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,9 +245,83 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Whether a panel is to be drawn.
+/// Whether a panel or the mouse pointer is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || pointer_now().is_some()
+}
+
+/// Where the layer is to draw a mouse pointer now, as a share of the
+/// window's client area (`[0, 1)` across and down), or none: asked at each
+/// present. It must answer at once and take no lock a thread waiting on
+/// the present could hold.
+pub type PointerSource = fn() -> Option<[f32; 2]>;
+
+/// The [`PointerSource`] (`larp_hle::menucursor`, `LARP_MENU_CURSOR_DRAW`), 0 for none.
+static POINTER_SOURCE: AtomicUsize = AtomicUsize::new(0);
+
+/// From the next present on, draws an arrow (the Windows arrow's shape,
+/// its tip where `source` says) over the frame whenever `source` gives a
+/// place: over the panels, blended by its outline's alpha.
+pub fn set_pointer_source(source: PointerSource) {
+    POINTER_SOURCE.store(source as usize, Ordering::Release);
+}
+
+fn pointer_now() -> Option<[f32; 2]> {
+    let source = POINTER_SOURCE.load(Ordering::Acquire);
+    if source == 0 {
+        return None;
+    }
+    // SAFETY: only `set_pointer_source` stores here, a `PointerSource`.
+    let source = unsafe { std::mem::transmute::<usize, PointerSource>(source) };
+    source().filter(|p| p.iter().all(|v| v.is_finite()))
+}
+
+/// The arrow before scaling: `B` its outline, `W` its inside (the Windows
+/// arrow's shape), the tip at the top left.
+const ARROW: [&str; 19] = [
+    "B",
+    "BB",
+    "BWB",
+    "BWWB",
+    "BWWWB",
+    "BWWWWB",
+    "BWWWWWB",
+    "BWWWWWWB",
+    "BWWWWWWWB",
+    "BWWWWWWWWB",
+    "BWWWWWWWWWB",
+    "BWWWWWWBBBBB",
+    "BWWWBWWB",
+    "BWWBBWWB",
+    "BWB  BWWB",
+    "BB   BWWB",
+    "B     BWWB",
+    "      BWWB",
+    "       BB",
+];
+
+/// The arrow at `scale` pixels for one of [`ARROW`]'s: its size and RGBA pixels.
+fn arrow(scale: u32) -> (u32, u32, Vec<[u8; 4]>) {
+    let scale = scale.max(1);
+    let w = ARROW.iter().map(|r| r.len()).max().unwrap_or(1) as u32 * scale;
+    let h = ARROW.len() as u32 * scale;
+    let mut pixels = vec![[0u8; 4]; (w * h) as usize];
+    for (y, row) in ARROW.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            let colour = match c {
+                b'B' => [0, 0, 0, 255],
+                b'W' => [255, 255, 255, 255],
+                _ => continue,
+            };
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let (px, py) = (x as u32 * scale + dx, y as u32 * scale + dy);
+                    pixels[(py * w + px) as usize] = colour;
+                }
+            }
+        }
+    }
+    (w, h, pixels)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -971,12 +1046,96 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        // Asked before any lock of ours is taken.
+        let pointer = super::pointer_now();
+        let mut buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
+        if let Some(at) = pointer
+            && let Some(buffer) = record_pointer(host, list, back, format, width, height, at)
+        {
+            buffers.push(buffer);
+        }
         (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// The pointer's picture for one output: an upload buffer of RGBA rows.
+    struct PointerDrawn {
+        output: (u32, u32, i32, (u32, u32)),
+        buffer: ID3D12Resource,
+        size: (u32, u32),
+        pitch: u32,
+    }
+
+    static POINTER: Mutex<Option<PointerDrawn>> = Mutex::new(None);
+
+    /// The pointer's scale: the monitor's scale for text times how much the
+    /// picture is stretched into the window, so it is as large on the
+    /// screen as the system's arrow (12 x 19 pixels at 96 DPI).
+    fn pointer_scale(back_height: u32) -> u32 {
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
+        let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
+        (dpi as f32 / 96.0 * stretch).round().clamp(1.0, 8.0) as u32
+    }
+
+    /// Records the arrow blended over `back` with its tip at `at` (a share
+    /// of the output), drawing it first for this output. The buffer is
+    /// returned for the caller to keep until the list has run.
+    #[allow(clippy::too_many_arguments)]
+    fn record_pointer(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        at: [f32; 2],
+    ) -> Option<ID3D12Resource> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if !super::blend::ready(host, format) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(format = format.0, "overlay: no blend pass for this output: the mouse pointer is not drawn");
+            }
+            return None;
+        }
+        let sq = squeeze_of(width, height);
+        let output = (width, height, format.0, sq);
+        let mut drawn = POINTER.lock().unwrap_or_else(|e| e.into_inner());
+        if drawn.as_ref().is_none_or(|d| d.output != output) {
+            let scale = pointer_scale(height);
+            let (w, h, rgba) = super::arrow(scale);
+            let rgb = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            let picture = squeeze(
+                super::Picture { width: w, height: h, pixels: rgb, rgba: Some(rgba) },
+                sq.0 as f32 / 4096.0,
+                sq.1 as f32 / 4096.0,
+            );
+            let rgba = picture.rgba.as_ref()?;
+            let pitch = picture.width * 4;
+            let (resource, data) =
+                host.upload_buffer(crate::hostmem::Pool::Upload, u64::from(pitch) * u64::from(picture.height))?;
+            // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+            unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+            tracing::info!(
+                width,
+                height,
+                scale,
+                arrow_width = picture.width,
+                arrow_height = picture.height,
+                "overlay: the mouse pointer is drawn by the layer over this output"
+            );
+            *drawn = Some(PointerDrawn { output, buffer: resource, size: (picture.width, picture.height), pitch });
+        }
+        let d = drawn.as_ref()?;
+        let x = ((at[0].clamp(0.0, 1.0) * width as f32) as u32).min(width - 1);
+        let y = ((at[1].clamp(0.0, 1.0) * height as f32) as u32).min(height - 1);
+        super::blend::draw(host, list, back, format, (width, height), &d.buffer, d.pitch, (x, y), d.size)
+            .then(|| d.buffer.clone())
     }
 
     /// [`record`] for the panel at `place`.

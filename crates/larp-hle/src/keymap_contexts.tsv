@@ -1,0 +1,12 @@
+# Sets of the title's input contexts measured on together (the tops of the mapper's
+# slots, read from test-run logs). Columns: hashes (comma-separated), times seen, names.
+BF0250A2,F5A638B9	118	InteractionLockOn + OnFoot
+9E5E209E,F5A638B9	54	PrecisionAimContext + OnFoot
+3053AF51,579FFAC8	12	?3053AF51 + InVehicle
+514F87C9,F5A638B9	3	InteractionMultiInputRightTrigger + OnFoot
+579FFAC8,BF0250A2	1	InVehicle + InteractionLockOn
+F4FDC93B,F5A638B9	9	?F4FDC93B (car theft minigame) + OnFoot
+579FFAC8,D8F9E406	2	InVehicle + ?D8F9E406
+99143149,9E5E209E,F5A638B9	11	?99143149 + PrecisionAimContext + OnFoot
+99143149,F5A638B9	2	?99143149 + OnFoot
+44B35E8F,579FFAC8	2	?44B35E8F + InVehicle
