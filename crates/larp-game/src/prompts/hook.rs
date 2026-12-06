@@ -334,6 +334,26 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
     let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
+            let drawn = if super::native_requested() {
+                match super::add_native_icons(&drawn, &glyph) {
+                    Ok((with_keys, added)) => {
+                        tracing::info!(
+                            icons = added,
+                            bytes = with_keys.len(),
+                            mouse_icons = super::mouse_icons(),
+                            "prompts: native key and mouse icons added to the icon movie \
+                             (LARP_PROMPT_ICONS=native; Main_Button_<0x100+VK>, Main_Button_<0x200+mouse>)"
+                        );
+                        with_keys
+                    }
+                    Err(why) => {
+                        tracing::warn!(why, "prompts: native key icons not added: the icon movie keeps the pad's only");
+                        drawn
+                    }
+                }
+            } else {
+                drawn
+            };
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
@@ -345,11 +365,16 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             match style {
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
+                    mouse_icons = super::mouse_icons(),
                     "prompts: key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
+                ),
+                Style::Stock => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: the icon movie keeps the title's pad pictures"
                 ),
             }
             return Some(redrawn);
@@ -424,6 +449,9 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
             }
             Style::PlayStation => {
                 tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+            }
+            Style::Stock => {
+                tracing::info!("prompts: the title loads the icon movie with its pad pictures");
             }
         }
     }

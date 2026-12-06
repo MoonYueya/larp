@@ -102,6 +102,11 @@ static WANTED: LazyLock<bool> = LazyLock::new(|| {
     }
 });
 
+/// The title's device in use follows real input again (the hook is in).
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 fn base() -> usize {
     BASE.load(Ordering::Acquire)
 }

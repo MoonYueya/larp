@@ -49,6 +49,7 @@ pub mod memcheck;
 pub mod menucursor;
 pub mod menumappings;
 pub mod nativekbm;
+pub mod prompticons;
 pub mod settings;
 pub mod vehicle;
 

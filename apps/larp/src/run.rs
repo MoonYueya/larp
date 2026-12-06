@@ -145,19 +145,30 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPT_ICONS=native: the pad icons keep the pad's pictures
+    //     (Xbox, or PlayStation when that style is picked) and the movie gets a key
+    //     cap / mouse picture for every KEY_* / MOUSE_* source; `prompticons`
+    //     has the title pick the action's key while the keyboard is in use.
     {
         let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        let native_icons = larp_game::prompts::native_requested();
+        let style = match style {
+            Some(larp_game::prompts::Style::PlayStation) => Some(larp_game::prompts::Style::PlayStation),
+            _ if native_icons => Some(larp_game::prompts::Style::Stock),
+            other => other,
+        };
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                larp_game::prompts::Style::Stock => "pad pictures + native key icons",
             };
             
-            if style == larp_game::prompts::Style::KeyCaps
+            if (style == larp_game::prompts::Style::KeyCaps || native_icons)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
@@ -275,6 +286,12 @@ pub fn run(
     // title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The prompts show the key of their action with the keyboard in use
+    // (`LARP_PROMPT_ICONS=native`; off by default; build 1.0.2.1 only), after
+    // the native kbm, before the last input and the title run (the same
+    // order as the probes of a later change, which compare its bytes).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::prompticons::install(image.base()) };
     // The title's device in use follows the last device with real input
     // again, starting on the keyboard without a host pad (with
     // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
@@ -763,7 +780,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Stock) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
