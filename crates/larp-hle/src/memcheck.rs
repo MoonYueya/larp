@@ -6,8 +6,8 @@
 //! `VirtualQuery` of their own before reading it. In the title's big pools a
 //! query costs about 2 ms (the kernel walks the pages to size the region;
 //! `larp_gpu::host` measured it), and the hooks on the input path ask
-//! several per call: with the keyboard in use, the prompt lookups of
-//! `0x50c420` and `crate::mouselook`'s node made a frame
+//! several per call: with the keyboard in use, `crate::prompticons`'s ~15
+//! lookups a frame of `0x50c420` and `crate::mouselook`'s node made a frame
 //! 100-200 ms (measured: 5-10 fps in the world with the
 //! keyboard, ~30 with the pad in the same place).
 //!
@@ -340,13 +340,14 @@ fn guarded_copy(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// The modules whose hooks are timed.
 #[derive(Clone, Copy, Debug)]
 pub enum Hook {
-    MouseLook = 0,
-    LastInput = 1,
-    MouseSens = 2,
+    PromptIcons = 0,
+    MouseLook = 1,
+    LastInput = 2,
+    MouseSens = 3,
 }
 
-const HOOKS: usize = 3;
-const HOOK_NAMES: [&str; HOOKS] = ["mouselook", "lastinput", "mousesens"];
+const HOOKS: usize = 4;
+const HOOK_NAMES: [&str; HOOKS] = ["prompticons", "mouselook", "lastinput", "mousesens"];
 static HOOK_NS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 static HOOK_CALLS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 const SUMMARY_EVERY_US: u64 = 5_000_000;

@@ -1103,6 +1103,12 @@ pub(crate) fn esc_route() -> (u32, String) {
     )
 }
 
+/// The parameter a key pressed now reaches the mapper as (only Esc has a
+/// route): what `crate::prompticons` checks a prompt's key against.
+pub(crate) fn route_key(vk: u32) -> u32 {
+    if vk == crate::keymap::KEY_ESCAPE { esc_route().0 } else { vk }
+}
+
 /// A key of the device on its way to the mapper: Esc goes where
 /// [`esc_route`] says (a line per press); a key with no binding is counted.
 fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
