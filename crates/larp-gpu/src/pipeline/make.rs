@@ -1375,9 +1375,11 @@ fn listed() {
                         added += 1;
                     }
                 }
-                drop(queue);
                 if added > 0 {
                     PEAK.fetch_max(WAITING.fetch_add(added, Ordering::Relaxed) + added, Ordering::Relaxed);
+                }
+                drop(queue);
+                if added > 0 {
                     AVAILABLE.notify_all();
                 }
             } else {
@@ -1499,6 +1501,7 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut last_report = Instant::now();
         loop {
             let tick = if HOLD.load(Ordering::Relaxed) && WAITING.load(Ordering::Relaxed) == 0 {
                 Duration::from_millis(50)
@@ -1517,6 +1520,17 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && waiting != 0 && last_report.elapsed() >= Duration::from_secs(30) {
+                last_report = Instant::now();
+                tracing::info!(
+                    waiting, finished = made, loaded_with_blob = loaded, created_without_blob = compiled,
+                    skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                    busy = BUSY.load(Ordering::Relaxed), compute_busy = COMPUTE_BUSY.load(Ordering::Relaxed),
+                    translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
+                    waiting_for_translations_s = super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+                    "pipelines: prewarm progress"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 let listed_total = LISTED_COUNT.load(Ordering::Relaxed);
@@ -1675,6 +1689,7 @@ const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
 struct Queue {
+    compute: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
@@ -1682,6 +1697,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            compute: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
@@ -1697,6 +1713,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.computes() {
+            self.compute.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1725,27 +1743,37 @@ impl Queue {
     /// Keep workers from piling up behind the same shader's OnceLock.
     /// Requested pipelines keep priority. If every candidate is busy,
     /// take the head anyway; this is a scheduling hint, not a dependency.
-    fn pop_background(&mut self) -> Option<Arc<Pending>> {
-        let first = std::iter::from_fn(|| self.queued.pop_front())
+    fn pop_background(lane: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+        let first = std::iter::from_fn(|| lane.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         if first.shaders.iter().any(|s| s.is_translating())
-            && let Some(pos) = self.queued.iter().take(31).position(|p| {
+            && let Some(pos) = lane.iter().take(31).position(|p| {
                 p.queue_state.load(Ordering::Relaxed) == QUEUED && !p.shaders.iter().any(|s| s.is_translating())
             })
         {
-            let ready = self.queued.remove(pos);
-            self.queued.push_front(first);
+            let ready = lane.remove(pos);
+            lane.push_front(first);
             ready
         } else {
             Some(first)
         }
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self, compute_busy: usize, compute_limit: usize) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        let p = requested.or_else(|| self.pop_background())?;
+        let p = requested
+            .or_else(|| {
+                if compute_busy < compute_limit {
+                    Self::pop_background(&mut self.compute)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| Self::pop_background(&mut self.queued))
+            // Only limit compute when graphics is waiting; don't idle a worker.
+            .or_else(|| Self::pop_background(&mut self.compute))?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -1753,6 +1781,11 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static COMPUTE_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+fn compute_limit(workers: usize) -> usize {
+    (workers / 2).clamp(2, 6).min(workers.max(1))
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1780,7 +1813,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next() -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        let limit = compute_limit(WORKERS.load(Ordering::Relaxed) as usize);
+        if let Some(p) = queue.pop(COMPUTE_BUSY.load(Ordering::Relaxed), limit) {
+            if p.computes() {
+                // Reserve under the queue lock, before the next worker chooses.
+                COMPUTE_BUSY.fetch_add(1, Ordering::Relaxed);
+            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1868,6 +1906,9 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        if p.computes() {
+                            COMPUTE_BUSY.fetch_sub(1, Ordering::Relaxed);
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2011,10 +2052,33 @@ mod tests {
         queue.bump(&c);
         queue.bump(&c);
         assert_eq!(queue.requested.len(), 3);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &c));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &b));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &a));
-        assert!(queue.pop().is_none());
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &b));
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &a));
+        assert!(queue.pop(0, 1).is_none());
+    }
+
+    #[test]
+    fn cold_queue_balances_compute_without_delaying_live_requests_or_idling() {
+        let compute = |bytes: &'static [u8]| {
+            Arc::new(Pending::new(vec![super::super::shader("compute", bytes)], None))
+        };
+        let first = compute(b"compute-lane-first");
+        let second = compute(b"compute-lane-second");
+        let asked = compute(b"compute-lane-requested");
+        let graphics = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        for p in [&first, &second, &asked, &graphics] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        assert_eq!(queue.push(&asked, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(1, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &first));
+        assert!(Arc::ptr_eq(&queue.pop(1, 1).unwrap(), &graphics));
+        assert!(Arc::ptr_eq(&queue.pop(1, 1).unwrap(), &second));
+        assert!(queue.pop(1, 1).is_none()); // Promoted entry is not created twice.
+        assert_eq!(compute_limit(1), 1);
+        assert_eq!(compute_limit(12), 6);
     }
 
     #[test]
@@ -2028,10 +2092,10 @@ mod tests {
         assert_eq!(queue.push(&busy, QUEUED), Some(true));
         assert_eq!(queue.push(&ready, QUEUED), Some(true));
         assert_eq!(queue.push(&request, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &request));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &ready));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &busy));
-        assert!(queue.pop().is_none());
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &request));
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &ready));
+        assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &busy));
+        assert!(queue.pop(0, 1).is_none());
         shader.active_translations.store(0, Ordering::Relaxed);
     }
 
