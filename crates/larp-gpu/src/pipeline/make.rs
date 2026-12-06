@@ -51,6 +51,7 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    keep_for_world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -83,6 +84,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep_for_world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at: AtomicU64::new(u64::MAX),
@@ -102,6 +104,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep_for_world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_at: AtomicU64::new(u64::MAX),
@@ -152,17 +155,18 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Make and retain recently drawn pipelines even if a disk blob exists.
         let wanted = !self.computes() && super::used::wanted(&self.key);
-        let warming = !self.computes() && !wanted && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes() && !wanted && !self.keep_for_world.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
+                let needed = self.keep_for_world.load(Ordering::Relaxed) || self.asked.load(Ordering::Relaxed) != u64::MAX;
+                if !needed {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                 }
-                !asked
+                !needed
             };
             if released {
                 if let Some(key) = super::blobs::parse_hex_key(&self.key)
@@ -187,12 +191,12 @@ impl Pending {
         }
         let keep = made.is_none() || kept_compute || wanted || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
+            let needed = self.keep_for_world.load(Ordering::Relaxed) || self.asked.load(Ordering::Relaxed) != u64::MAX;
+            if !needed {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
-            asked
+            needed
         };
         if keep {
             let kept = if kept_compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
@@ -931,7 +935,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    if p.warmed.load(Ordering::Relaxed) && !p.keep_for_world.load(Ordering::Relaxed) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -947,8 +951,34 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LAST_CREATED_MS.store(crate::host::now_ms(), Ordering::Relaxed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    mark_world_pipeline(&p);
     queue(&p);
     p
+}
+
+// Keep only title-created graphics PSOs from after menu prewarm through
+// the first render-phase setup. The on-disk key and DXIL are unchanged.
+const WORLD_KEEP_CAP: usize = 256;
+static WORLD_KEEP_SLOTS: AtomicUsize = AtomicUsize::new(0);
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+fn reserve_world_slot(slots: &AtomicUsize) -> bool {
+    slots.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < WORLD_KEEP_CAP).then_some(n + 1)).is_ok()
+}
+
+fn mark_world_pipeline(p: &Pending) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if p.computes() || p.shaders.is_empty() || !WORLD_LOAD_WINDOW.load(Ordering::Acquire)
+        || PHASES_DONE.load(Ordering::Relaxed) || p.made.get().is_some()
+        || super::used::wanted(p.key())
+        || !*ENABLED.get_or_init(|| std::env::var("LARP_KEEP_WORLD_LOAD").as_deref() != Ok("0"))
+    {
+        return;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !PHASES_DONE.load(Ordering::Relaxed) && !p.keep_for_world.load(Ordering::Relaxed) && reserve_world_slot(&WORLD_KEEP_SLOTS) {
+        p.keep_for_world.store(true, Ordering::Relaxed);
+    }
 }
 
 const WARM_INDEX_MAGIC: &[u8; 8] = b"VICBIDX2";
@@ -1430,6 +1460,7 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+static WORLD_LOAD_WINDOW: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1462,10 +1493,12 @@ pub fn wait_until_all_made() {
                 .0;
         }
     }
+    PHASES_DONE.store(true, Ordering::Relaxed);
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        world_load_selected = WORLD_KEEP_SLOTS.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
 }
@@ -1547,6 +1580,7 @@ fn progress() {
                     true
                 };
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= empty_target && quiet_created {
+                    WORLD_LOAD_WINDOW.store(true, Ordering::Release);
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,
@@ -2124,6 +2158,14 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &b));
         assert!(Arc::ptr_eq(&queue.pop(0, 1).unwrap(), &a));
         assert!(queue.pop(0, 1).is_none());
+    }
+
+    #[test]
+    fn world_pipeline_retention_stops_at_its_cap() {
+        let slots = AtomicUsize::new(WORLD_KEEP_CAP - 1);
+        assert!(reserve_world_slot(&slots));
+        assert!(!reserve_world_slot(&slots));
+        assert_eq!(slots.load(Ordering::Relaxed), WORLD_KEEP_CAP);
     }
 
     #[test]
