@@ -149,7 +149,9 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // Make and retain recently drawn pipelines even if a disk blob exists.
+        let wanted = !self.computes() && super::used::wanted(&self.key);
+        let warming = !self.computes() && !wanted && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -182,7 +184,7 @@ impl Pending {
         {
             record_warm_pair(key, blob_key);
         }
-        let keep = made.is_none() || kept_compute || {
+        let keep = made.is_none() || kept_compute || wanted || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -365,10 +367,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if !p.computes() {
+            super::used::note(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1059,7 +1065,18 @@ fn try_warm_skip(
     warm_map: &HashMap<[u8; 16], [u8; 16]>,
     on_disk: impl Fn(&[u8; 16]) -> bool,
 ) -> bool {
-    if pending.computes() {
+    try_warm_skip_with_retention(pending, warm_map, on_disk, super::used::wanted(pending.key()))
+}
+
+// Kept graphics PSOs (base and quad variants) must reach the workers, not
+// just be marked warm by #481. Disk availability is not live residency.
+fn try_warm_skip_with_retention(
+    pending: &Pending,
+    warm_map: &HashMap<[u8; 16], [u8; 16]>,
+    on_disk: impl Fn(&[u8; 16]) -> bool,
+    keep_resident: bool,
+) -> bool {
+    if pending.computes() || keep_resident {
         return false;
     }
     let skip = super::blobs::parse_hex_key(pending.key())
@@ -1951,6 +1968,26 @@ mod tests {
         let mut corrupt = encoded.clone();
         corrupt[50] ^= 0xFF;
         assert!(decode_warm_index(&corrupt, &fp).is_none());
+    }
+
+    #[test]
+    fn retained_base_and_quad_are_not_skipped_by_disk_index() {
+        let vs = super::super::shader("vertex", b"retained-warm-vs");
+        let base = Arc::new(Pending::new(vec![vs], Some(Box::new(GraphicsState::default()))));
+        let quad = Pending::quad_of(&base);
+        for p in [&*base, &quad] {
+            let mut pairs = HashMap::new();
+            pairs.insert(super::super::blobs::parse_hex_key(p.key()).unwrap(), [7u8; 16]);
+            assert!(!try_warm_skip_with_retention(p, &pairs, |_| panic!("retained PSO must be queued"), true));
+            assert!(!p.warmed.load(Ordering::Relaxed));
+            // Unretained PSOs still use #481's fast warm skip.
+            assert!(try_warm_skip_with_retention(p, &pairs, |_| true, false));
+            assert!(p.warmed.load(Ordering::Relaxed));
+        }
+        let cs = Pending::new(vec![super::super::shader("compute", b"retained-warm-cs")], None);
+        for keep in [false, true] {
+            assert!(!try_warm_skip_with_retention(&cs, &HashMap::new(), |_| panic!("compute cannot skip"), keep));
+        }
     }
 
     #[test]
