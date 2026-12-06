@@ -257,6 +257,34 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The mapper's mouse/cursor sources (`LARP_CURSOR_PROBE`, `LARP_MENU_CURSOR`;
+    // both off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menucursor::install(image.base()) };
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
+    // default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::contextprobe::install(image.base()) };
+    // The native mouse look (`LARP_NATIVE_MOUSE_LOOK=1`; off by default; build
+    // 1.0.2.1 only), before the menu mappings (which add its look mappings).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mouselook::install(image.base()) };
+    // The menu cursor actions' mouse mappings and events (`LARP_MENU_MAPPINGS=1`;
+    // off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menumappings::install(image.base()) };
+    // The engine's keyboard+mouse device attached to the input mapper
+    // (`LARP_NATIVE_KBM=1`; off by default; build 1.0.2.1 only), before the
+    // title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The title's device in use follows the last device with real input
+    // again, starting on the keyboard without a host pad (with
+    // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
+    // after the menu mappings and the native kbm (they compare 0x41c94d0's
+    // bytes), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::lastinput::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
