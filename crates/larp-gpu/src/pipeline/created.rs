@@ -149,7 +149,7 @@ impl Record {
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
 /// by hash); and the pipelines a draw asked a quad mask variant of.
-type PendingShader = (String, Vec<u8>);
+type PendingShader = (String, Arc<[u8]>);
 
 #[derive(Default)]
 struct Noted {
@@ -167,7 +167,7 @@ impl Noted {
             self.fresh.push((key.to_owned(), record.body()));
             for shader in shaders {
                 if self.shaders.insert(shader.hash.clone()) {
-                    self.fresh_shaders.push((shader.hash.clone(), shader.container.clone()));
+                    self.fresh_shaders.push((shader.hash.clone(), Arc::clone(&shader.container)));
                 }
             }
         }
