@@ -248,6 +248,15 @@ pub fn set_style(style: Style) {
     if STYLE.swap(held, Ordering::Relaxed) == held {
         return;
     }
+    // The store is keyed by where the movie lives, and the title hands the
+    // same place over again when it reloads one. What was kept there is a
+    // copy drawn in the style of the device before, so forget it: the next
+    // hand-over draws the movie again in the style in use now, and serve
+    // cannot answer with the stale copy.
+    kept().stored.clear();
+    // The line about the title loading the icon movie is worth having again
+    // for the new style, which is otherwise silent.
+    SERVED.store(false, Ordering::Relaxed);
     match style {
         Style::KeyCaps => tracing::info!("prompts: the icon movie follows the device to key caps"),
         Style::PlayStation => {
