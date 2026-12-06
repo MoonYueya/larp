@@ -13117,6 +13117,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::dispatchsizes::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

@@ -72,6 +72,7 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
+mod dispatchsizes;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
