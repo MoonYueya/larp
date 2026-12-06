@@ -7,8 +7,8 @@
 //! - The default table is data: `keymap_default.tsv` (made from the title's control data and the
 //!   PC reference QWERTY layout (standard Rockstar PC conventions)): per binding a group (the context it shows under),
 //!   an id (`INPUT_JUMP`; `INPUT_MOVE_UD:UP` = the key pushes the stick up;
-//!   `0x1234ABCD` = an action of the GTA VI without a name), two keys
-//!   (`KEY_*`/`MOUSE_*`, the engine's names), where it came from (`gta6` our
+//!   `0x1234ABCD` = an action of the title without a name), two keys
+//!   (`KEY_*`/`MOUSE_*`, the engine's names), where it came from (`title` our
 //!   choice, `pcref`, `stick`, `papel` = the key of the named actions on the
 //!   same pad button in the same group, `-` none), the pad source and the
 //!   contexts the action is on in.
@@ -110,7 +110,7 @@ pub struct Binding {
     pub pad: String,
     /// Where the action is on (the groups of the table).
     pub contexts: Vec<String>,
-    /// `gta6`, `pcref`, `stick`, `papel`, `-`.
+    /// `title`, `classic`, `pcref`, `stick`, `papel`, `-`.
     pub origin: String,
     pub note: String,
     /// The key follows the PC reference (two such bindings on one key is what the PC reference does).
@@ -497,7 +497,7 @@ fn load() -> Table {
         bindings = t.bindings.len(),
         with_keys,
         origins = %origins.join(","),
-        "keymap: default table (keymap_default.tsv: the PC reference keys by action, GTA VI choices, sticks, pad roles)"
+        "keymap: default table (keymap_default.tsv: the PC reference keys by action, the title's choices, sticks, pad roles)"
     );
     if let Some(path) = t.path.clone() {
         match std::fs::read_to_string(&path) {
@@ -688,7 +688,7 @@ fn apparent(a: &Binding, b: &Binding) -> Option<&'static str> {
     let stick = |p: &str| p == "PAD_LX" || p == "PAD_LY";
     let trigger = |p: &str| p == "PAD_R2" || p == "PAD_L2";
     if (stick(&pa) && trigger(&pb)) || (stick(&pb) && trigger(&pa)) {
-        return Some("walking stick and a trigger (W walks and accelerates, as GTA V PC)");
+        return Some("walking stick and a trigger (W walks and accelerates, as on the classic PC layout)");
     }
     if (pa == "PAD_LX" || pa == "PAD_LY") && (pb == "PAD_LX" || pb == "PAD_LY") {
         return Some("the same way of the left stick (the pad moves both)");
