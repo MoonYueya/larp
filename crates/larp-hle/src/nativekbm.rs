@@ -80,7 +80,7 @@
 //! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01); this
 //! module is under the same licence.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -196,19 +196,12 @@ const DUAL_LINES: u64 = 12;
 /// A key press and a pad event this close are the same press by both paths.
 const DUAL_WINDOW_US: u64 = 100_000;
 
-static NATIVE_ON: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("LARP_NATIVE_KBM").is_ok_and(|v| v.trim() == "1"));
-/// `LARP_NATIVE_KBM_MOUSE=1`; on by default with `LARP_NATIVE_KEYMAP=1` (the
-/// mouse buttons and the wheel are sources of the actions, as the keys:
-/// `crate::keymap`), unless `LARP_NATIVE_KBM_MOUSE=0`.
-static MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    let keymap = std::env::var("LARP_NATIVE_KEYMAP").is_ok_and(|v| v.trim() == "1");
-    *NATIVE_ON
-        && match std::env::var("LARP_NATIVE_KBM_MOUSE") {
-            Ok(v) => v.trim() == "1",
-            Err(_) => keymap,
-        }
-});
+/// `LARP_NATIVE_KBM=1` (`crate::input_gates`).
+static NATIVE_ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().kbm);
+/// `LARP_NATIVE_KBM_MOUSE=1`, with `LARP_NATIVE_KBM=1`; unset, on with
+/// `LARP_NATIVE_KEYMAP=1` (the mouse buttons and the wheel are sources of
+/// the actions, as the keys: `crate::keymap`) (`crate::input_gates`).
+static MOUSE_ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().kbm_mouse);
 static AS_PAD: LazyLock<bool> = LazyLock::new(|| {
     *NATIVE_ON && std::env::var("LARP_NATIVE_KBM_AS_PAD").is_ok_and(|v| v.trim() == "1")
 });
@@ -302,7 +295,198 @@ pub(crate) fn add_motion(dx: i32, dy: i32) {
     if *MOUSE_ON {
         MOTION_X.fetch_add(dx, Ordering::Relaxed);
         MOTION_Y.fetch_add(dy, Ordering::Relaxed);
+        DELIVERY.raw_in.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Exactly once: each physical key and button against what reached the mapper.
+// ---------------------------------------------------------------------------
+//
+// A physical key is a change of the title's key table between its two
+// halves (the device's update sends one event per change, `0x5457890`'s loop
+// or ours); what reached the mapper is the device's `KEY_*` events our
+// listener forwarded and the mapper queued (`forward`). Per key, more events
+// than changes are duplicates, fewer are lost. The legacy path is the virtual
+// pad pressing a bound pad source within 100 ms of the key (`dual`). The
+// releases of a focus loss or the exit are counted apart (`injected`).
+
+struct Delivery {
+    physical: [AtomicU32; 256],
+    mapper: [AtomicU32; 256],
+    injected: AtomicU64,
+    buttons_physical: AtomicU64,
+    buttons_mapper: AtomicU64,
+    raw_in: AtomicU64,
+    raw_out: AtomicU64,
+    /// Raw counts a focus loss or the exit threw away (not delivered).
+    raw_released: AtomicU64,
+}
+static DELIVERY: Delivery = Delivery {
+    physical: [const { AtomicU32::new(0) }; 256],
+    mapper: [const { AtomicU32::new(0) }; 256],
+    injected: AtomicU64::new(0),
+    buttons_physical: AtomicU64::new(0),
+    buttons_mapper: AtomicU64::new(0),
+    raw_in: AtomicU64::new(0),
+    raw_out: AtomicU64::new(0),
+    raw_released: AtomicU64::new(0),
+};
+/// The raw counts not yet sent when the last window closed.
+static RAW_PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// What a window's raw counts leave unexplained: `raw_in` is what came in,
+/// `raw_out` what was sent, `released` what a release threw away, and the
+/// counts still waiting at the window's start and end (0 = balanced).
+fn raw_residual(raw_in: u64, raw_out: u64, released: u64, pending_before: u64, pending_after: u64) -> i128 {
+    i128::from(raw_in) + i128::from(pending_before) - i128::from(raw_out) - i128::from(released) - i128::from(pending_after)
+}
+
+/// The raw counts waiting to be sent now.
+fn raw_pending() -> u64 {
+    u64::from(MOTION_X.load(Ordering::Relaxed).unsigned_abs() + MOTION_Y.load(Ordering::Relaxed).unsigned_abs())
+}
+/// The device's update is sending our releases (not physical input).
+static INJECTING: AtomicBool = AtomicBool::new(false);
+/// The keys the mapper has down from this device (by virtual key), as the
+/// events forwarded left them.
+static HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A mouse button went down or up in the window (`crate::menucursor`).
+pub(crate) fn note_physical_button() {
+    DELIVERY.buttons_physical.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts the key table's changes the device's update is about to send.
+fn count_physical_keys() {
+    let table = base() + KEY_TABLE;
+    for key in 0..0xffusize {
+        // SAFETY: the 0x200-byte key table inside the image.
+        let (a, b) = unsafe { (((table + key) as *const u8).read_volatile(), ((table + 0x100 + key) as *const u8).read_volatile()) };
+        if a != b {
+            DELIVERY.physical[key].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `(physical, mapper, duplicates, lost)` of the window, the counters reset.
+fn take_delivery() -> (u64, u64, u64, u64) {
+    let (mut physical, mut mapper, mut duplicates, mut lost) = (0u64, 0u64, 0u64, 0u64);
+    for key in 0..256 {
+        let p = u64::from(DELIVERY.physical[key].swap(0, Ordering::Relaxed));
+        let m = u64::from(DELIVERY.mapper[key].swap(0, Ordering::Relaxed));
+        physical += p;
+        mapper += m;
+        duplicates += m.saturating_sub(p);
+        lost += p.saturating_sub(m);
+    }
+    (physical, mapper, duplicates, lost)
+}
+
+// ---------------------------------------------------------------------------
+// Focus loss and exit: nothing stays held in the mapper.
+// ---------------------------------------------------------------------------
+
+const RELEASE_NONE: u8 = 0;
+const RELEASE_FOCUS: u8 = 1;
+const RELEASE_EXIT: u8 = 2;
+/// A release asked of the device's next update (on its thread, under the
+/// input lock, where the title sends its own key events).
+static RELEASE: AtomicU8 = AtomicU8::new(RELEASE_NONE);
+
+/// The window lost the focus (`WM_KILLFOCUS`, `WM_ACTIVATE` off,
+/// `WM_ACTIVATEAPP` off): the device's next update sends key-up for every key
+/// and button the mapper has down and zeroes the mouse's motion.
+pub(crate) fn focus_lost() {
+    if *NATIVE_ON {
+        let _ = RELEASE.compare_exchange(RELEASE_NONE, RELEASE_FOCUS, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// The title is ending (`crate::modules::lifecycle::end_title`): the same
+/// release, asked of the device's next update; logged now with what is held.
+pub(crate) fn exiting() {
+    if !*NATIVE_ON {
+        return;
+    }
+    RELEASE.store(RELEASE_EXIT, Ordering::Release);
+    let held = keys_of(std::array::from_fn(|i| HELD[i].load(Ordering::Relaxed)));
+    tracing::info!(
+        keys_held = held.len(),
+        keys = %held.iter().map(|&vk| param_label(vk as u32)).collect::<Vec<_>>().join(","),
+        buttons_held = MOUSE_SENT.lock().unwrap_or_else(|e| e.into_inner()).buttons.count_ones(),
+        "native kbm: exit: the release of every key and button held is asked of the device's next update"
+    );
+}
+
+/// In the device's update: the release asked for, if any.
+fn release_if_asked(device: usize) {
+    let why = RELEASE.swap(RELEASE_NONE, Ordering::AcqRel);
+    if why == RELEASE_NONE || !ATTACHED.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = base();
+    // SAFETY: the title's senders (bytes compared at install).
+    let (key_event, value_event) = unsafe {
+        (
+            std::mem::transmute::<usize, KeyEventFn>(base + KEY_EVENT),
+            std::mem::transmute::<usize, ValueEventFn>(base + VALUE_EVENT),
+        )
+    };
+    INJECTING.store(true, Ordering::Relaxed);
+    let keys = keys_of(std::array::from_fn(|i| HELD[i].load(Ordering::Relaxed)));
+    for &vk in &keys {
+        // SAFETY: the title's sender with its device, in the device's update.
+        unsafe { key_event(device, vk as u32, 0) };
+    }
+    let mut buttons = 0u32;
+    if *MOUSE_ON {
+        let mut sent = MOUSE_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..5u32 {
+            if sent.buttons & (1 << i) != 0 {
+                // SAFETY: as above.
+                unsafe { key_event(device, MOUSE_LEFT + i, 0) };
+                buttons += 1;
+            }
+        }
+        sent.buttons = 0;
+        let s = &mut *sent;
+        for (is_down, param) in [(&mut s.wheel_up, MOUSE_WHEEL_UP), (&mut s.wheel_down, MOUSE_WHEEL_DOWN)] {
+            if *is_down {
+                // SAFETY: as above.
+                unsafe { key_event(device, param, 0) };
+                *is_down = false;
+                buttons += 1;
+            }
+        }
+        drop(sent);
+        menucursor::clear_notches();
+        // The motion (and the centred stick) back to rest: one 0 each.
+        let (x, y) = (MOTION_X.swap(0, Ordering::Relaxed), MOTION_Y.swap(0, Ordering::Relaxed));
+        DELIVERY.raw_released.fetch_add(u64::from(x.unsigned_abs() + y.unsigned_abs()), Ordering::Relaxed);
+        {
+            let mut stick = STICK.lock().unwrap_or_else(|e| e.into_inner());
+            stick.at = [0.0; 2];
+        }
+        let flags: u32 = 3;
+        for (stored, param) in [(STORED_MOUSE_X, MOUSE_X), (STORED_MOUSE_Y, MOUSE_Y)] {
+            // SAFETY: the title's sender with the device's own stored value.
+            unsafe { value_event(device, device + stored, param, &flags, 0.0) };
+        }
+    }
+    INJECTING.store(false, Ordering::Relaxed);
+    let still: usize = HELD.iter().map(|w| w.load(Ordering::Relaxed).count_ones() as usize).sum();
+    tracing::info!(
+        released = keys.len() + buttons as usize,
+        keys = %keys.iter().map(|&vk| param_label(vk as u32)).collect::<Vec<_>>().join(","),
+        buttons,
+        mouse_motion_zeroed = *MOUSE_ON,
+        still_held = still,
+        frame = larp_gpu::frame::current(),
+        "native kbm: {}: released {} keys/buttons (key-up to the mapper by the device's own sender)",
+        if why == RELEASE_EXIT { "exit" } else { "focus lost" },
+        keys.len() + buttons as usize
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +746,7 @@ fn send_look_motion(base: usize) {
     let value_event = unsafe { std::mem::transmute::<usize, ValueEventFn>(base + VALUE_EVENT) };
     let dx = MOTION_X.swap(0, Ordering::Relaxed);
     let dy = MOTION_Y.swap(0, Ordering::Relaxed);
+    DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
     let flags: u32 = 3;
     let mut events = 0u32;
     let mut zero = false;
@@ -772,14 +957,16 @@ fn queue_len() -> u16 {
     unsafe { ((base() + QUEUE_COUNT) as *const u16).read_volatile() }
 }
 
-/// Forwards to the mapper's listener, counting the events it drops.
-fn forward(context: usize, event: &Event) {
+/// Forwards to the mapper's listener, counting the events it drops; whether
+/// the mapper queued it.
+fn forward(context: usize, event: &Event) -> bool {
     let base = base();
     let before = queue_len();
     // SAFETY: the title's listener (bytes compared at install), with the
     // node's context, on the device's thread (under the input lock).
     unsafe { std::mem::transmute::<usize, ListenerFn>(base + QUEUE_EVENT)(context, event) };
-    if queue_len() == before {
+    let queued = queue_len() != before;
+    if !queued {
         COUNTS.dropped.fetch_add(1, Ordering::Relaxed);
         if !LOGGED_DROP.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -790,6 +977,7 @@ fn forward(context: usize, event: &Event) {
             );
         }
     }
+    queued
 }
 
 /// The keyboard+mouse device's node calls this in place of `0x41c94d0`.
@@ -853,7 +1041,24 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
             e.id = (e.id & !0xff) | u32::from(pad);
         }
     }
-    forward(context, &e);
+    let queued = forward(context, &e);
+    // Exactly once: by the device's own key (before Esc's route) or button.
+    let injected = INJECTING.load(Ordering::Relaxed);
+    if param < 0x100 {
+        let vk = param as usize;
+        if pressed {
+            HELD[vk / 64].fetch_or(1 << (vk % 64), Ordering::Relaxed);
+        } else {
+            HELD[vk / 64].fetch_and(!(1 << (vk % 64)), Ordering::Relaxed);
+        }
+        if injected {
+            DELIVERY.injected.fetch_add(1, Ordering::Relaxed);
+        } else if queued {
+            DELIVERY.mapper[vk].fetch_add(1, Ordering::Relaxed);
+        }
+    } else if (0x1000..0x1005).contains(&param) && !injected && queued {
+        DELIVERY.buttons_mapper.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1238,10 @@ static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// In place of the device's update `0x5457890`.
 unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
     COUNTS.updates.fetch_add(1, Ordering::Relaxed);
+    if device == base() + KBM_DEVICE && ATTACHED.load(Ordering::Relaxed) {
+        release_if_asked(device);
+        count_physical_keys();
+    }
     if !*MOUSE_ON || !ATTACHED.load(Ordering::Relaxed) || device != base() + KBM_DEVICE {
         let original = ORIGINAL_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
@@ -1122,6 +1331,7 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
         // mapper update (`send_look_motion`).
         let dx = MOTION_X.swap(0, Ordering::Relaxed);
         let dy = MOTION_Y.swap(0, Ordering::Relaxed);
+        DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
         value(STORED_MOUSE_X, MOUSE_X, dx as f32 * read_f32(CURSOR_SCALE_X));
         value(STORED_MOUSE_Y, MOUSE_Y, dy as f32 * read_f32(CURSOR_SCALE_Y));
     }
@@ -1203,6 +1413,38 @@ fn summary(base: usize) {
             esc_to_game = ESC_TO_GAME.swap(0, Ordering::Relaxed),
             keys_without_action = %names(&keys_of(unbound)),
             "keymap: the last ~5 s (Esc routes: menu = back, game = pause; both_paths in the line below must be 0)"
+        );
+    }
+    let (physical, mapper, duplicates, lost) = take_delivery();
+    let legacy_pad = COUNTS.dual.load(Ordering::Relaxed);
+    let (buttons_physical, buttons_mapper) =
+        (DELIVERY.buttons_physical.swap(0, Ordering::Relaxed), DELIVERY.buttons_mapper.swap(0, Ordering::Relaxed));
+    let (raw_in, raw_out) = (DELIVERY.raw_in.swap(0, Ordering::Relaxed), DELIVERY.raw_out.swap(0, Ordering::Relaxed));
+    let raw_released = DELIVERY.raw_released.swap(0, Ordering::Relaxed);
+    let pending = raw_pending();
+    let pending_before = RAW_PENDING.swap(pending, Ordering::Relaxed);
+    let injected = DELIVERY.injected.swap(0, Ordering::Relaxed);
+    if physical + mapper + buttons_physical + buttons_mapper + raw_in + raw_out + raw_released + legacy_pad + injected != 0 {
+        let host_pad = crate::modules::gameinput::xinput_pad_present() || crate::modules::gameinput::playstation_pad_present();
+        tracing::info!(
+            physical,
+            mapper,
+            legacy_pad,
+            duplicates,
+            lost,
+            injected_releases = injected,
+            buttons_physical,
+            buttons_mapper,
+            raw_in,
+            raw_out,
+            raw_pending = pending,
+            raw_released,
+            raw_residual = raw_residual(raw_in, raw_out, raw_released, pending_before, pending),
+            host_pad = if host_pad { "attached" } else { "none" },
+            mapper_pad = device_kind(slot_device(0)),
+            pad_keys_off = crate::keymap::pad_keys_off(),
+            frame = larp_gpu::frame::current(),
+            "native kbm: delivery check (the last ~5 s; physical = key table changes, mapper = KEY_* the mapper queued: exactly once is mapper = physical, duplicates = lost = 0 and legacy_pad = 0 with pad_keys_off; raw_in + the last raw_pending = raw_out + raw_released + raw_pending, raw_residual = 0)"
         );
     }
     tracing::info!(
@@ -1325,5 +1567,24 @@ pub unsafe fn install(base: usize) {
         Err(e) => {
             tracing::warn!(error = %e, "native kbm: update hook not placed (attach still done; no update count, no real mouse)")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raw_residual;
+
+    /// The raw counts balance across windows: what comes in is sent, thrown
+    /// away by a release, or still waiting (carried to the next window).
+    #[test]
+    fn raw_counts_balance_across_windows() {
+        // Frame 5375 of a test run: 2 counts came in after the window's swap.
+        assert_eq!(raw_residual(1292, 1290, 0, 0, 2), 0);
+        // The next window sends them with nothing new.
+        assert_eq!(raw_residual(0, 2, 0, 2, 0), 0);
+        // A focus loss throws away what was waiting.
+        assert_eq!(raw_residual(10, 4, 6, 0, 0), 0);
+        // A count that went nowhere shows.
+        assert_eq!(raw_residual(5, 3, 0, 0, 0), 2);
     }
 }

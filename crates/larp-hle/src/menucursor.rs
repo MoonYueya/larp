@@ -911,11 +911,13 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         ((lparam >> 16) & 0xffff) as i16 as i32,
     );
     let press = |button: u8| {
+        crate::nativekbm::note_physical_button();
         BUTTONS_DOWN.fetch_or(button, Ordering::Relaxed);
         BUTTONS_PRESSED.fetch_or(button, Ordering::Relaxed);
         BUTTONS_PRESSED_MAPPINGS.fetch_or(button, Ordering::Relaxed);
     };
     let release = |button: u8| {
+        crate::nativekbm::note_physical_button();
         BUTTONS_DOWN.fetch_and(!button, Ordering::Relaxed);
     };
     match message {
