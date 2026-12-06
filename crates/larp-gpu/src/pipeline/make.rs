@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(super) mod prefetch;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -125,6 +127,11 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.make_inner(false);
+    }
+
+    // A lookahead claim is outside WAITING and must not publish a failed guess.
+    fn make_inner(&self, speculative: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -155,7 +162,7 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Make and retain recently drawn pipelines even if a disk blob exists.
         let wanted = !self.computes() && super::used::wanted(&self.key);
-        let warming = !self.computes() && !wanted && !self.keep_for_world.load(Ordering::Relaxed)
+        let warming = !speculative && !self.computes() && !wanted && !self.keep_for_world.load(Ordering::Relaxed)
             && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -180,6 +187,13 @@ impl Pending {
             super::blobs::clear_last_blob();
             made = host();
         }
+        if speculative && made.is_none() {
+            // Retry if a draw raced this claim; otherwise let a future draw try normally.
+            if prefetch::release_failed(self) {
+                return;
+            }
+            made = host();
+        }
         let compute = self.computes();
         let kept_compute = made.is_some() && compute;
         if !compute
@@ -189,7 +203,7 @@ impl Pending {
         {
             record_warm_pair(key, blob_key);
         }
-        let keep = made.is_none() || kept_compute || wanted || {
+        let keep = speculative || made.is_none() || kept_compute || wanted || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let needed = self.keep_for_world.load(Ordering::Relaxed) || self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !needed {
@@ -370,9 +384,9 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         if !p.computes() {
             super::used::note(&p.key);
         }
@@ -381,6 +395,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
+    let measure = first && prefetch::enabled() && !p.computes();
+    let began = (measure && p.made.get().is_none()).then(Instant::now);
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
@@ -404,7 +420,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let result = p.made.get()?.as_ref();
+    if measure && result.is_some() {
+        prefetch::used(p, began.map_or(Duration::ZERO, |t| t.elapsed()));
+    }
+    result
 }
 
 /// Milliseconds since the first ask for the time ([`Pending::dropped_at`]).
