@@ -4,8 +4,6 @@ use std::time::Duration;
 
 pub(super) const LIMIT: usize = 256;
 const MIN_REPLAY_SCORE: u32 = 20_000;
-const STARTUP_LIMIT: usize = 64;
-const MIN_STARTUP_SCORE: u32 = 100_000;
 const MAX_SCORE: u32 = 5_000_000;
 const HEADER: &str = "larp-pso-history-v1";
 #[derive(Default)]
@@ -67,11 +65,6 @@ impl Plan {
         self.order().into_iter().filter(|key| self.0[key] >= MIN_REPLAY_SCORE).collect()
     }
 
-    pub(super) fn startup_keys(&self) -> Vec<String> {
-        self.order().into_iter().filter(|key| self.0[key] >= MIN_STARTUP_SCORE)
-            .take(STARTUP_LIMIT).collect()
-    }
-
     pub(super) fn encode(&self) -> String {
         use std::fmt::Write;
         let mut out = format!("{HEADER}\n");
@@ -113,21 +106,6 @@ mod tests {
         assert_eq!(p.order(), ["b".repeat(32)]);
         assert_eq!(p.0[&"b".repeat(32)], MAX_SCORE * 3 / 4);
     }
-    #[test]
-    fn startup_only_selects_the_slowest_bounded_subset() {
-        let mut p = Plan::default();
-        for n in 0..100 {
-            p.used(&format!("{n:032x}"), Duration::from_millis(105 + n));
-        }
-        p.used(&"f".repeat(32), Duration::from_millis(98));
-        assert_eq!(p.startup_keys().len(), 64);
-        assert_eq!(p.startup_keys()[0], format!("{:032x}", 99));
-        assert_eq!(p.startup_keys()[63], format!("{:032x}", 36));
-        assert!(!p.startup_keys().contains(&"f".repeat(32)));
-        assert!(p.replay().contains(&"f".repeat(32)));
-        assert!(Plan::default().startup_keys().is_empty());
-    }
-
     #[test]
     fn bounded_deterministic() {
         let mut p = Plan::default();

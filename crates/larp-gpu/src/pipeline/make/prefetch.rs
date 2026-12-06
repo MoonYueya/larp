@@ -2,7 +2,6 @@
 //! The sidecar only ranks logical keys. Driver blobs still go through Store.
 mod plan;
 use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED, WAITING};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{
@@ -15,11 +14,6 @@ type Sample = (String, Duration);
 static TX: OnceLock<SyncSender<Sample>> = OnceLock::new();
 static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
-static STARTUP: OnceLock<HashSet<String>> = OnceLock::new();
-
-pub(super) fn startup_wanted(key: &str) -> bool {
-    STARTUP.get().is_some_and(|keys| keys.contains(key))
-}
 
 pub(super) fn enabled() -> bool {
     TX.get().is_some() && !STOP.load(Relaxed)
@@ -37,16 +31,13 @@ pub(in crate::pipeline) fn start(dir: &Path) {
     }
     let (tx, rx) = mpsc::sync_channel(4096);
     let path = dir.join("pso-first-use-v1.txt");
-    let plan = load_plan(&path);
-    let startup = plan.startup_keys().into_iter().collect();
     let mut builder = std::thread::Builder::new().name("larp-pipelines-lookahead".into());
     if let Some(stack) = super::worker_stack() {
         builder = builder.stack_size(stack);
     }
-    match builder.spawn(move || run(rx, path, plan)) {
+    match builder.spawn(move || run(rx, path)) {
         Ok(thread) => {
             *worker = Some(thread);
-            let _ = STARTUP.set(startup);
             let _ = TX.set(tx);
         }
         Err(e) => tracing::warn!(error=%e, "PSO lookahead: could not start worker"),
@@ -98,23 +89,18 @@ pub(super) fn release_failed(p: &Pending) -> bool {
     true
 }
 
-fn load_plan(path: &Path) -> plan::Plan {
-    use std::io::Read;
-    // Bound the read itself even if another process replaces the sidecar.
-    const MAX_BYTES: u64 = 128 * 1024;
-    let mut text = String::new();
-    match std::fs::File::open(path).and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text)) {
-        Ok(n) if n as u64 <= MAX_BYTES => plan::Plan::parse(&text),
-        _ => plan::Plan::default(),
-    }
-}
-
-fn run(rx: mpsc::Receiver<Sample>, path: PathBuf, mut plan: plan::Plan) {
+fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
     // SAFETY: only the calling thread is affected.
     unsafe {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    let mut plan = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.len() <= 128 * 1024)
+        .and_then(|_| std::fs::read_to_string(&path).ok())
+        .map(|s| plan::Plan::parse(&s))
+        .unwrap_or_default();
     let mut keys = plan.replay().into_iter().peekable();
     let mut dirty = false;
     let mut report = Instant::now();
