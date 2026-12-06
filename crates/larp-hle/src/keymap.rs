@@ -161,16 +161,9 @@ struct Table {
     path: Option<PathBuf>,
 }
 
-static ON: LazyLock<bool> = LazyLock::new(|| {
-    let asked = std::env::var("LARP_NATIVE_KEYMAP").is_ok_and(|v| v.trim() == "1");
-    if asked && !crate::nativekbm::requested() {
-        tracing::warn!(
-            "keymap: LARP_NATIVE_KEYMAP=1 needs LARP_NATIVE_KBM=1 (the keys reach the mapper by the engine's keyboard device): keymap off"
-        );
-        return false;
-    }
-    asked
-});
+/// `LARP_NATIVE_KEYMAP=1` with `LARP_NATIVE_KBM=1` (the keys reach the
+/// mapper by the engine's keyboard device; `crate::input_gates` warns).
+static ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().keymap);
 static LEGACY: LazyLock<bool> =
     LazyLock::new(|| std::env::var("LARP_LEGACY_PAD_KEYS").is_ok_and(|v| v.trim() == "1"));
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| Mutex::new(load()));
@@ -199,7 +192,12 @@ pub(crate) fn live() -> bool {
 /// N5: the virtual pad presses nothing for the keyboard (logged once when
 /// it starts).
 pub(crate) fn pad_keys_off() -> bool {
-    let off = live() && !*LEGACY;
+    let off = crate::input_gates::pad_keys_off(
+        *ON,
+        INJECTED.load(Ordering::Relaxed),
+        crate::nativekbm::keyboard_attached(),
+        *LEGACY,
+    );
     if off && !PAD_KEYS_OFF_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             frame = larp_gpu::frame::current(),

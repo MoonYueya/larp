@@ -101,6 +101,13 @@ static WANTED: LazyLock<bool> = LazyLock::new(|| {
 pub fn wanted() -> bool {
     *WANTED
 }
+
+/// Whether the direct camera would be on for this environment, given whether
+/// the native mouse look is asked for (`crate::input_gates`, which resolves
+/// the native switches before [`wanted`] is read).
+pub(crate) fn direct_camera_asked(native_look_asked: bool) -> bool {
+    mouse::mnk_enabled() && direct_camera_wanted(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(), native_look_asked)
+}
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
