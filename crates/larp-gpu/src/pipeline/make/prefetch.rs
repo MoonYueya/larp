@@ -1,4 +1,4 @@
-//! Learn slow graphics PSOs for startup prewarm, with separate opt-in idle replay.
+//! Learn slow graphics PSOs; startup prewarm and idle replay are independent opt-ins.
 //! The sidecar only ranks logical keys. Driver blobs still go through Store.
 mod plan;
 use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED, WAITING};
@@ -38,19 +38,21 @@ pub(in crate::pipeline) fn start(dir: &Path) {
     let (tx, rx) = mpsc::sync_channel(4096);
     let path = dir.join("pso-first-use-v1.txt");
     let plan = load_plan(&path);
-    let startup = plan.startup_keys().into_iter().collect();
+    let startup = startup_keys(&plan, std::env::var("LARP_PSO_STARTUP_PREWARM").ok().as_deref());
+    let startup_candidates = startup.len();
     let mut builder = std::thread::Builder::new().name("larp-pipelines-lookahead".into());
     if let Some(stack) = super::worker_stack() {
         builder = builder.stack_size(stack);
     }
     // A low-priority thread can still contend with live draws inside the driver.
-    // Keep learning and menu prewarm independent from speculative in-play creation.
+    // Learning does not require either form of speculative creation.
     let idle_replay = std::env::var("LARP_PSO_IDLE_REPLAY").as_deref() == Ok("1");
     match builder.spawn(move || run(rx, path, plan, idle_replay)) {
         Ok(thread) => {
             *worker = Some(thread);
             let _ = STARTUP.set(startup);
             let _ = TX.set(tx);
+            tracing::info!(startup_candidates, "PSO lookahead: startup history selected");
         }
         Err(e) => tracing::warn!(error=%e, "PSO lookahead: could not start worker"),
     }
@@ -110,6 +112,10 @@ fn load_plan(path: &Path) -> plan::Plan {
         Ok(n) if n as u64 <= MAX_BYTES => plan::Plan::parse(&text),
         _ => plan::Plan::default(),
     }
+}
+
+fn startup_keys(plan: &plan::Plan, opt_in: Option<&str>) -> HashSet<String> {
+    if opt_in == Some("1") { plan.startup_keys().into_iter().collect() } else { HashSet::new() }
 }
 
 fn idle_keys(plan: &plan::Plan, idle_replay: bool) -> Vec<String> {
@@ -206,14 +212,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabling_idle_replay_still_keeps_startup_and_learning() {
+    fn history_learning_does_not_schedule_work_without_explicit_opt_in() {
         let mut plan = plan::Plan::default();
         let key = "a".repeat(32);
         plan.used(&key, Duration::from_millis(200));
         assert!(idle_keys(&plan, false).is_empty());
         assert_eq!(idle_keys(&plan, true), [key.clone()]);
-        assert_eq!(plan.startup_keys(), [key]);
-        assert_eq!(plan::Plan::parse(&plan.encode()).startup_keys(), plan.startup_keys());
+        let recovered = plan::Plan::parse(&plan.encode());
+        assert!(startup_keys(&recovered, None).is_empty());
+        assert!(startup_keys(&recovered, Some("0")).is_empty());
+        assert!(startup_keys(&recovered, Some("invalid")).is_empty());
+        assert_eq!(startup_keys(&recovered, Some("1")), HashSet::from([key]));
     }
 
     #[test]

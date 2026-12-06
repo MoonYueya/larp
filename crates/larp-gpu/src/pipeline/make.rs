@@ -1447,6 +1447,8 @@ fn listed() {
             let shared_map = shared_guard.get_or_insert_with(|| HashMap::with_capacity(resolved_recipes.len()));
             plan_listed_queues(batches, shared_map)
         };
+        let queued_compute = compute_queue.len();
+        let queued_graphics = graphics_queue.len();
         let slow_history = graphics_queue.iter().filter(|p| prefetch::startup_wanted(p.key())).count();
         if slow_history != 0 {
             // The normal graphics lane builds these first and keeps its FIFO otherwise.
@@ -1483,6 +1485,8 @@ fn listed() {
             listed = recipes.len(),
             queued = queued_total,
             warm_skipped,
+            queued_compute,
+            queued_graphics,
             slow_history,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
