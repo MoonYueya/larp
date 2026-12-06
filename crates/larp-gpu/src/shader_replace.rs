@@ -164,6 +164,7 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HAS_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -709,6 +710,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if !heap.iter().any(|h| h == hash) {
             heap.push(hash.to_owned());
+            HAS_HEAP.store(true, std::sync::atomic::Ordering::Release);
         }
     }
     tracing::info!(
@@ -861,7 +863,61 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
+    if !HAS_HEAP.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Adds the active replacement shader configuration to `h` so cached pipeline
+/// indices invalidate whenever replacement shaders or heap limits change.
+pub(crate) fn fingerprint(h: &mut blake3::Hasher) {
+    let limit = larp_shader::emit::view_heap_limit();
+    h.update(&limit.to_le_bytes());
+    let Some(Ok(files)) = FOLDER.get() else {
+        h.update(&[0u8]);
+        return;
+    };
+    h.update(&[1u8]);
+    let mut entries: Vec<(&(String, &'static str), &File)> = files.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    h.update(&(entries.len() as u64).to_le_bytes());
+    let wide = limit == (1 << 21) - 1;
+    for ((hash, stage), root_file) in entries {
+        h.update(hash.as_bytes());
+        h.update(&[0]);
+        h.update(stage.as_bytes());
+        h.update(&[0]);
+        let active = if wide { root_file.wide.as_deref() } else { Some(root_file) };
+        match active {
+            Some(f) => {
+                h.update(&[1]);
+                h.update(&f.bytes);
+                h.update(&[u8::from(f.heap)]);
+                h.update(&(f.views.len() as u64).to_le_bytes());
+                for v in &f.views {
+                    h.update(&[v.k, v.slot, u8::from(v.positions)]);
+                    h.update(&v.dword.to_le_bytes());
+                }
+                if let Some(iface) = &f.interface {
+                    h.update(&[1, u8::from(iface.strides)]);
+                    h.update(&iface.group_base.unwrap_or(u32::MAX).to_le_bytes());
+                    h.update(&(iface.samplers.len() as u64).to_le_bytes());
+                    for &(words, cmp) in &iface.samplers {
+                        for w in words {
+                            h.update(&w.to_le_bytes());
+                        }
+                        h.update(&[u8::from(cmp)]);
+                    }
+                } else {
+                    h.update(&[0]);
+                }
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
 }
 
 /// Programs replaced, files refused and files for programs that do not

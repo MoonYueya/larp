@@ -39,15 +39,13 @@
 //! short), and the next append writes over it.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::PCSTR;
+use windows::Win32::Graphics::Direct3D12::D3D12_INPUT_LAYOUT_DESC;
 
 use super::Shader;
 use super::host::GraphicsState;
@@ -98,7 +96,6 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
@@ -108,11 +105,15 @@ impl Record {
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
-                data.extend_from_slice(&layout.NumElements.to_le_bytes());
+                state.extend_from_slice(&kind.to_le_bytes());
+                let len_pos = state.len();
+                state.extend_from_slice(&0u32.to_le_bytes());
+                let start = state.len();
+                state.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
-                    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    data.extend_from_slice(name);
+                    state.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    state.extend_from_slice(name);
                     for field in [
                         e.SemanticIndex,
                         e.Format.0 as u32,
@@ -121,17 +122,19 @@ impl Record {
                         e.InputSlotClass.0 as u32,
                         e.InstanceDataStepRate,
                     ] {
-                        data.extend_from_slice(&field.to_le_bytes());
+                        state.extend_from_slice(&field.to_le_bytes());
                     }
                 }
+                let data_len = (state.len() - start) as u32;
+                state[len_pos..len_pos + 4].copy_from_slice(&data_len.to_le_bytes());
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
+            let data = unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) };
+            state.extend_from_slice(&kind.to_le_bytes());
+            state.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            state.extend_from_slice(data);
         }
-        state.extend_from_slice(&kind.to_le_bytes());
-        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        state.extend_from_slice(&data);
     }
 
     fn body(&self) -> Vec<u8> {
@@ -234,6 +237,40 @@ impl Disk {
             quads: read_quads(dir),
         })
     }
+}
+
+/// Seeds `DISK` and `NOTED` dedup sets from what the startup preload catalog
+/// already read so periodic saves avoid re-reading `created-pipelines.bin` and
+/// re-hashing `created-shaders.bin`.
+pub(crate) fn seed_disk_and_noted(
+    keys: HashSet<String>,
+    whole: u64,
+    shaders: HashSet<String>,
+    shaders_whole: u64,
+    quads: HashSet<String>,
+) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.is_none() {
+        *disk = Some(Disk {
+            keys: keys.clone(),
+            whole,
+            shaders: shaders.clone(),
+            shaders_whole,
+            quads: quads.clone(),
+        });
+    }
+    drop(disk);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    noted.keys.extend(keys);
+    noted.fresh.retain(|(k, _)| !noted.keys.contains(k));
+    noted.shaders.extend(shaders);
+    noted.fresh_shaders.retain(|s| !noted.shaders.contains(&s.hash));
+    noted.quads.extend(quads);
+    noted.fresh_quads.retain(|k| !noted.quads.contains(k));
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
@@ -420,6 +457,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
@@ -442,12 +480,65 @@ pub(crate) fn container_bytes() -> Vec<u8> {
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
+    #[cfg(test)]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
-        });
-        Self(entries)
+        Self::new_with_whole(bytes).0
+    }
+
+    pub(crate) fn new_with_whole(bytes: &'a [u8]) -> (Self, u64) {
+        if !bytes.starts_with(SHADERS_TAG) {
+            return (Self(HashMap::new()), 0);
+        }
+        let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+        let mut whole = SHADERS_TAG.len();
+        let mut raw = Vec::new();
+        while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            whole += 4 + container.len();
+            raw.push(container);
+        }
+        let mut entries = HashMap::with_capacity(raw.len());
+        if raw.len() >= 16 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 8)
+                .min(raw.len());
+            let chunk_size = raw.len().div_ceil(workers);
+            let batches: Vec<Vec<(String, blake3::Hash, &'a [u8])>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = raw
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&container| {
+                                    let full = blake3::hash(container);
+                                    (full.to_hex()[..16].to_owned(), full, container)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+            for batch in batches {
+                for (short, full, container) in batch {
+                    entries.insert(short, (full, container, None));
+                }
+            }
+        } else {
+            for container in raw {
+                let full = blake3::hash(container);
+                entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            }
+        }
+        (Self(entries), whole as u64)
+    }
+
+    pub(crate) fn shader_hashes(&self) -> HashSet<String> {
+        self.0.keys().cloned().collect()
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
@@ -467,6 +558,130 @@ fn read_quads(dir: &Path) -> HashSet<String> {
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
+pub(crate) fn pipeline_bytes() -> Vec<u8> {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(FILE)).ok())
+        .unwrap_or_default()
+}
+
+fn format_u64_hex(v: u64, buf: &mut [u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut x = v;
+    for slot in buf.iter_mut().rev() {
+        *slot = HEX[(x & 0xf) as usize];
+        x >>= 4;
+    }
+}
+
+enum InlineShaders {
+    Inline {
+        items: [(&'static str, [u8; 16]); 5],
+        len: u8,
+    },
+    Heap(Vec<(&'static str, [u8; 16])>),
+}
+
+impl InlineShaders {
+    fn as_slice(&self) -> &[(&'static str, [u8; 16])] {
+        match self {
+            Self::Inline { items, len } => &items[..usize::from(*len)],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+/// Zero-copy borrowed creation record pointing directly into the loaded catalog bytes.
+pub(crate) struct ListedRef<'a> {
+    shaders: InlineShaders,
+    state_bytes: Option<&'a [u8]>,
+}
+
+impl<'a> ListedRef<'a> {
+    pub(crate) fn shaders(&self) -> &[(&'static str, [u8; 16])] {
+        self.shaders.as_slice()
+    }
+
+    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
+        decode_graphics_state(self.state_bytes?)
+    }
+}
+
+fn decode_graphics_state(state_bytes: &[u8]) -> Option<Box<GraphicsState>> {
+    let mut at = Reader(state_bytes);
+    let mut graphics = Box::new(GraphicsState::default());
+    while !at.0.is_empty() {
+        let kind = at.u32()?;
+        let len = at.u32()? as usize;
+        let data = at.bytes(len)?;
+        if kind == INPUT_LAYOUT {
+            let _ = graphics.read_recorded_input_layout(data);
+        } else {
+            let mut subobject = [0u8; 4 + 336];
+            subobject[..4].copy_from_slice(&kind.to_le_bytes());
+            let copy_len = data.len().min(336);
+            subobject[4..4 + copy_len].copy_from_slice(&data[..copy_len]);
+            // SAFETY: a whole subobject of any type the state reads.
+            unsafe { graphics.read(kind, subobject.as_ptr()) };
+        }
+    }
+    Some(graphics)
+}
+
+fn listed_ref(body: &[u8]) -> Option<ListedRef<'_>> {
+    let mut at = Reader(body);
+    let count = at.u8()?;
+    let shaders = if count <= 5 {
+        let mut items = [("", [0u8; 16]); 5];
+        for slot in &mut items[..usize::from(count)] {
+            let stage = *STAGES.get(usize::from(at.u8()?))?;
+            format_u64_hex(at.u64()?, &mut slot.1);
+            slot.0 = stage;
+        }
+        InlineShaders::Inline { items, len: count }
+    } else {
+        let mut vec = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let stage = *STAGES.get(usize::from(at.u8()?))?;
+            let mut hex = [0u8; 16];
+            format_u64_hex(at.u64()?, &mut hex);
+            vec.push((stage, hex));
+        }
+        InlineShaders::Heap(vec)
+    };
+    let state_bytes = match at.u8()? {
+        0 => None,
+        _ => {
+            let slice = at.0;
+            let mut scan = Reader(slice);
+            while !scan.0.is_empty() {
+                let _kind = scan.u32()?;
+                let len = scan.u32()? as usize;
+                let _ = scan.bytes(len)?;
+            }
+            Some(slice)
+        }
+    };
+    Some(ListedRef { shaders, state_bytes })
+}
+
+pub(crate) fn parse_borrowed(bytes: &[u8]) -> (Vec<ListedRef<'_>>, u64) {
+    let mut records = Vec::new();
+    if !bytes.starts_with(TAG) {
+        return (records, 0);
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some((len, record)) = at
+        .u32()
+        .and_then(|len| Some((len, at.bytes(len as usize)?)))
+        .and_then(|(len, body)| listed_ref(body).map(|r| (len, r)))
+    {
+        whole += 4 + len as usize;
+        records.push(record);
+    }
+    (records, whole as u64)
+}
+
 /// One creation read back from the file.
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
@@ -481,19 +696,7 @@ impl Listed {
         let mut graphics = Box::new(GraphicsState::default());
         for (kind, data) in self.state.as_ref()? {
             if *kind == INPUT_LAYOUT {
-                let Some((names, elements)) = input_layout(data) else { continue };
-                let layout =
-                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
-                let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
-                // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // copies the elements and their names (`names` and
-                // `elements` live until after the call).
-                unsafe {
-                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
-                }
-                drop(names);
+                let _ = graphics.read_recorded_input_layout(data);
             } else {
                 // The type, then the data as the title had it at +4; the
                 // room of the largest subobject, so a short record reads
@@ -513,33 +716,6 @@ impl Listed {
     pub(crate) fn key(&self) -> String {
         super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
     }
-}
-
-/// An input layout's names and elements from a record's data.
-fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DESC>)> {
-    let mut at = Reader(data);
-    let count = at.u32()?;
-    let mut names = Vec::new();
-    let mut fields = Vec::new();
-    for _ in 0..count {
-        let len = at.u32()? as usize;
-        names.push(CString::new(at.bytes(len)?).ok()?);
-        fields.push([at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?, at.u32()?]);
-    }
-    let elements = names
-        .iter()
-        .zip(fields)
-        .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(name.as_ptr().cast()),
-            SemanticIndex: f[0],
-            Format: DXGI_FORMAT(f[1] as i32),
-            InputSlot: f[2],
-            AlignedByteOffset: f[3],
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
-            InstanceDataStepRate: f[5],
-        })
-        .collect();
-    Some((names, elements))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -603,13 +779,6 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
         records.push(record.1);
     }
     (records, whole as u64)
-}
-
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
 
 #[cfg(test)]
