@@ -1052,8 +1052,6 @@ static BY_HASH: LazyLock<HashMap<u32, &'static str>> = LazyLock::new(|| {
         .flat_map(|&(_, lower, case, name)| [(lower, name), (case, name)])
         .collect()
 });
-static PARAM_NAMES: LazyLock<HashMap<u32, &'static str>> =
-    LazyLock::new(|| PARAMS.iter().copied().collect());
 
 /// The action whose joaat hash (of the lower-case name, or of the name as
 /// written) is `hash` (`None`: not among the resolved names).
