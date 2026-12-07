@@ -48,10 +48,17 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
+        self.request_named(store, PSO, own, warmup)
+    }
+
+    fn request_named(&self, store: &Store, name: &str, own: &[u8], warmup: bool) -> bool {
         let (result, skipped) = unless_on_disk(warmup, || {
+            if pass_over_in(Some(store), name) {
+                return Err(E_ABORT.into());
+            }
             pipeline_in(
                 Some(store),
-                PSO,
+                name,
                 "graphics",
                 |cached| {
                     let mut calls = self.0.borrow_mut();
@@ -312,4 +319,24 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn a_shader_update_only_rebuilds_changed_host_keys() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    let key = |dxil: &[u8]| name("graphics", b"root", &[dxil], "state");
+    let old = key(b"old translation");
+    let unchanged = key(b"unchanged translation");
+    assert!(!driver.request_named(&store, &old, BLOB_A, true));
+    assert!(!driver.request_named(&store, &unchanged, BLOB_B, true));
+    driver.assert_calls(&[Call::Compiled, Call::Compiled]);
+    assert!(driver.request_named(&store, &key(b"unchanged translation"), BLOB_B, true));
+    assert!(!driver.request_named(&store, &key(b"new translation"), BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    assert!(!driver.request_named(&store, &unchanged, BLOB_B, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_B)]);
+    assert_ne!(unchanged, name("graphics", b"different root", &[b"unchanged translation"], "state"));
+    assert_ne!(unchanged, name("graphics", b"root", &[b"unchanged translation"], "different state"));
 }
