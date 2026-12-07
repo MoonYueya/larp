@@ -207,6 +207,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// This recording contains a blur workload sample (CPU metadata only).
+    #[cfg(feature = "diagnostics")]
+    blur_sampled: bool,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -234,7 +237,17 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        #[cfg(feature = "diagnostics")]
+        {
+            m.blur_sampled = false;
+        }
     }
+}
+
+/// Associate the sampled draw with this recording, without adding a mark.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn blur_sampled(list: &HostList) {
+    list.zones.marks().blur_sampled = true;
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -592,6 +605,9 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// Present-count window at the first send, not the rendered frame.
+    #[cfg(feature = "diagnostics")]
+    submit_window: Option<u64>,
 }
 
 impl Sending {
@@ -600,6 +616,8 @@ impl Sending {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
+            #[cfg(feature = "diagnostics")]
+            submit_window: times().then(|| crate::queue::presented() + 1),
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
@@ -609,7 +627,11 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending {
+        submission: 0, clock: 0, behind: 0,
+        #[cfg(feature = "diagnostics")]
+        submit_window: None,
+    }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -732,12 +754,23 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    let m = list.zones.marks();
+    #[cfg(feature = "diagnostics")]
+    if m.blur_sampled && let Some(submit_window) = sent.submit_window {
+        tracing::info!(
+            list_id = list.id(), submission = sent.submission, submit_window, queue,
+            "blur workload: sampled list landed"
+        );
+    }
+    landed_marks(queue, &m, sent);
 }
 
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
-    let m = zones.marks();
+    landed_marks(queue, &zones.marks(), sent);
+}
+
+fn landed_marks(queue: usize, m: &Marks, sent: Sending) {
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
     };

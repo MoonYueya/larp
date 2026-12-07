@@ -529,6 +529,13 @@ static LIST_POSITION: AtomicU32 = AtomicU32::new(0);
 /// Every slot's top context at the last tick, lowest slot first.
 static TICK_TOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// Whether the probe's hooks are in (its contexts can be read); the
+/// diagnostics' phone probe asks before it reads them.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe_active() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
 /// The contexts on now, the most specific first: those asked for
 /// (`0x19cfa60`) in the last `within_us`, then the slots' tops at the last
 /// tick from the highest slot down (slot 0 holds `OnFoot`/`InVehicle`).

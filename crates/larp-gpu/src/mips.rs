@@ -1600,9 +1600,16 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// The frame of the last give-back of the streamed textures' empty heaps
+    /// ([`Store::release_empty_heaps`]).
+    released: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
+
+/// Streamed-texture heaps given back to the system by [`Store::release_empty_heaps`], since the
+/// start.
+static EMPTY_HEAPS_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
@@ -1683,10 +1690,13 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        let frame = crate::frame::current();
         if self.kept.is_empty() {
+            // Nothing kept, but the streamed textures' heaps may hold empty heaps of their own
+            // (`crate::texheap::release_empty`): give them back while the card is over its target.
+            self.release_empty_heaps(frame);
             return;
         }
-        let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -1707,11 +1717,35 @@ impl Store {
         if asked == 0 {
             return;
         }
+        // The streamed textures' heaps' free space is a heap in use for the allocator until it is
+        // empty: an empty one is given back here, so a rush that made heaps does not hold the
+        // card after it passes.
+        crate::texheap::release_empty();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// While the card's use is past the layer's target, gives the streamed textures' empty heaps
+    /// back to the system (`crate::texheap::release_empty`), once a frame. Every heap there is a
+    /// committed allocation of the graphics kernel's, and the allocator keeps one of them empty for
+    /// the next texture for the rest of the run: a rush that made heaps holds the card's memory
+    /// after it passes, and the card stays at its budget with the free space in heaps nothing uses.
+    fn release_empty_heaps(&mut self, frame: u64) {
+        if self.released == Some(frame) {
+            return;
+        }
+        self.released = Some(frame);
+        let over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+        if !over {
+            return;
+        }
+        let released = crate::texheap::release_empty();
+        if released != 0 {
+            EMPTY_HEAPS_RELEASED.fetch_add(u64::from(released), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2734,6 +2768,14 @@ pub(crate) fn line(frames: f64) {
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let released_heaps = EMPTY_HEAPS_RELEASED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if released_heaps != 0 {
+            let now = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps >> 20);
+            tracing::info!(
+                "streamed textures: {released_heaps} empty heaps given back to the system since the last line; the \
+                 heaps there are hold {now} MB"
+            );
+        }
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {

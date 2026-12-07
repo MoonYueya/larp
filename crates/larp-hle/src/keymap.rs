@@ -1076,4 +1076,60 @@ mod tests {
             "PrecisionAimContext + OnFoot in keymap_contexts.tsv"
         );
     }
+
+    /// Hold Tab (the action wheel) and press Space: the title must get the
+    /// wheel's own confirm (its D-pad Down, the heal), not only the on-foot
+    /// jump, which the wheel's context does not have as an action. Space picks
+    /// the pad's D-pad Down in every wheel; the action wheel's D-pad Down is
+    /// `INPUT_RADIAL_MENU_SHORTCUT_RDOWN` (context `88D6E22A`), so without a key
+    /// on that binding the second key of the chord reaches nothing while the
+    /// wheel is open. The two actions are on together in that context: the
+    /// chord is legal.
+    #[test]
+    fn holding_tab_then_pressing_space_reaches_the_action_wheels_confirm() {
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        let find = |id: &str| {
+            bindings
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap_or_else(|| panic!("{id} in the table"))
+        };
+        let wheel = find("INPUT_OPEN_WHEEL_MENU");
+        let confirm = find("INPUT_RADIAL_MENU_SHORTCUT_RDOWN");
+        let tab = parse_key("KEY_TAB");
+        let space = parse_key("KEY_SPACE");
+        assert_eq!(wheel.keys[0], tab, "Tab alone still opens the wheel");
+        assert_eq!(
+            confirm.keys[0], space,
+            "Space, while the wheel is open, is the wheel's D-pad Down (the heal)"
+        );
+        assert_eq!(find("INPUT_JUMP").keys[0], space, "Space alone still jumps");
+        // Both actions are on at the same time while the wheel is open: the chord forms.
+        assert!(
+            on_together(wheel, confirm),
+            "the wheel's open and its D-pad Down share the wheel's context (88D6E22A)"
+        );
+        // The planner puts each in the resolver under its own key, so holding
+        // Tab and pressing Space reaches the wheel's confirm on the title's side.
+        let p = plan(&|_| vec![SEQ_DIRECT], &|_, _| None);
+        let key_of = |action: &str| -> Vec<Option<u32>> {
+            let hash = joaat(action);
+            p.slots
+                .iter()
+                .filter(|s| p.mappings.iter().any(|m| m.0 == hash && m.2 == s.source))
+                .map(|s| Some(s.param))
+                .collect()
+        };
+        assert_eq!(
+            key_of("INPUT_OPEN_WHEEL_MENU"),
+            vec![tab],
+            "the wheel's open reaches the title on Tab"
+        );
+        assert_eq!(
+            key_of("INPUT_RADIAL_MENU_SHORTCUT_RDOWN"),
+            vec![space],
+            "the wheel's confirm (the heal) reaches the title on Space"
+        );
+    }
 }

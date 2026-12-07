@@ -40,12 +40,22 @@
 //!   device is attached, `[0x9ab14c0]` is set to it (`{CURSOR_X << 8 |
 //!   device}`) while it still holds the title's "none": the game starts on
 //!   the keyboard and mouse, as the PC reference without a pad.
+//! - Besides the title's value, the kind of the device of the last real
+//!   input is published ([`last_device_is_keyboard`], also for the stand-in
+//!   pad's echo, which the value leaves out): the prompts'
+//!   `LARP_PROMPT_DEVICE=auto` follows it (`crate::prompticons`), decided at
+//!   every prompt, so the icons switch with the device. The title's value
+//!   takes every real pad input (a stick held past half way is one, as on
+//!   the console); the prompts' device takes a pad's stick axis only when the
+//!   pad already has it or the keyboard and mouse have been quiet for
+//!   [`KEYBOARD_HOLD_US`]: a look input must not flip every prompt to the
+//!   pad's while the player is on the keyboard and mouse.
 //!
 //! Only the title's own `u32` at `0x9ab14c0` (in `.data`; its initialiser
 //! and the copy that reads it are compared) is written; the event is read.
 //! GPL-3.0, like the other input modules (Darner's mouse handling, TrustNo1).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
 use crate::inputnames::param_label;
@@ -92,6 +102,29 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static WRITTEN: AtomicU32 = AtomicU32::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static ECHOES: AtomicU64 = AtomicU64::new(0);
+/// The device that produced the last real input ([`KIND_NONE`] until one,
+/// [`KIND_KEYBOARD`] or [`KIND_PAD`] after): the title's value alone cannot
+/// say (`LARP_NATIVE_KBM_AS_PAD` keeps the pad's device, and the keyboard's
+/// stand-in pad's echo is dropped from the value).
+const KIND_NONE: u8 = 0;
+const KIND_KEYBOARD: u8 = 1;
+const KIND_PAD: u8 = 2;
+static LAST_KIND: AtomicU8 = AtomicU8::new(KIND_NONE);
+/// When the keyboard and mouse last gave real input ([`now_us`], 0 = never):
+/// a pad's stick moving does not take the prompts' device from the keyboard
+/// and mouse while they are still in use (an analog axis is a look input,
+/// not a choice of device; a drifting or held stick would otherwise flip
+/// every prompt to the pad's).
+static LAST_KEYBOARD_US: AtomicU64 = AtomicU64::new(0);
+/// How long after a key or the mouse a pad's stick stays the keyboard's.
+const KEYBOARD_HOLD_US: u64 = 2_000_000;
+
+/// µs since this module's first use (the same kind of clock as
+/// `crate::prompticons`').
+fn now_us() -> u64 {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_micros() as u64
+}
 
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     let value = std::env::var("LARP_LAST_INPUT").unwrap_or_default();
@@ -102,9 +135,19 @@ static WANTED: LazyLock<bool> = LazyLock::new(|| {
     }
 });
 
-/// The title's device in use follows real input again (the hook is in).
-pub(crate) fn active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+/// The last real input the layer saw: `Some(true)` the keyboard and mouse,
+/// `Some(false)` the pad, `None` none yet. The keyboard's stand-in pad's echo
+/// counts as the keyboard and mouse (it presses only for them); a pad input
+/// counts as the pad only when it can only be a real pad, as [`write`]'s
+/// callers rule. What `LARP_PROMPT_DEVICE=auto` follows
+/// (`crate::prompticons`), read at every prompt, so a switch between the
+/// devices shows on the next prompt drawn.
+pub(crate) fn last_device_is_keyboard() -> Option<bool> {
+    match LAST_KIND.load(Ordering::Relaxed) {
+        KIND_KEYBOARD => Some(true),
+        KIND_PAD => Some(false),
+        _ => None,
+    }
 }
 
 fn base() -> usize {
@@ -186,6 +229,37 @@ fn write(value: u32, why: &'static str) {
     }
 }
 
+/// Publishes `kind` ([`KIND_KEYBOARD`] or [`KIND_PAD`]) for the prompts'
+/// `LARP_PROMPT_DEVICE=auto` ([`last_device_is_keyboard`]), logging a change.
+fn publish(kind: u8, source: u32, why: &'static str) {
+    if kind == KIND_KEYBOARD {
+        LAST_KEYBOARD_US.store(now_us().max(1), Ordering::Relaxed);
+    }
+    if LAST_KIND.swap(kind, Ordering::Relaxed) != kind {
+        tracing::info!(
+            device = if kind == KIND_KEYBOARD { "keyboard+mouse" } else { "pad" },
+            source = %param_label(source >> 8),
+            why,
+            frame = larp_gpu::frame::current(),
+            "last input: the prompts' device follows the last real input"
+        );
+    }
+}
+
+/// Whether a pad input takes the device from the keyboard and mouse. A
+/// button or a trigger pressed does (a deliberate press is a choice of
+/// device); a stick axis (`PAD_LX`..`PAD_RY`) only when the pad is already
+/// the device, the keyboard and mouse were never used, or they have been
+/// quiet for `hold_us`: a look input, held or drifting, must not flip every
+/// prompt to the pad's while the player is on the keyboard and mouse.
+fn stick_takes_device(prev: u8, last_keyboard_us: u64, now: u64, hold_us: u64) -> bool {
+    match prev {
+        KIND_PAD => true,
+        KIND_KEYBOARD => now.saturating_sub(last_keyboard_us) >= hold_us,
+        _ => last_keyboard_us == 0 || now.saturating_sub(last_keyboard_us) >= hold_us,
+    }
+}
+
 /// No host pad at start: the keyboard+mouse device once attached, while the
 /// title's last input is still its "none".
 pub(crate) fn start_on_keyboard() {
@@ -207,6 +281,7 @@ pub(crate) fn start_on_keyboard() {
     }
     if read_u32(LAST_INPUT) == NONE {
         write((CURSOR_X << 8) | device, "no host pad at start: the keyboard and mouse (as the PC reference without a pad)");
+        publish(KIND_KEYBOARD, CURSOR_X << 8, "no host pad at start: the keyboard and mouse");
     }
 }
 
@@ -236,11 +311,41 @@ unsafe extern "C" fn listener_hook(mapper: usize, event: *const u32) {
         ("keyboard+mouse", Some(kbm)) if !*KBM_AS_PAD => (param << 8) | kbm,
         _ => source,
     };
-    if !listed(source & 0xff) || read_u32(LAST_INPUT) == source {
+    if !listed(source & 0xff) {
         return;
     }
-    if kind == "pad" && stand_in_echoes() && !crate::modules::gameinput::host_pad_recent() {
+    // The keyboard's stand-in pad's echo of a key or the mouse is the
+    // keyboard and mouse's own input, though the title's value is not
+    // written for it (the echo left out). The prompts' device must still
+    // follow it (`LARP_PROMPT_DEVICE=auto`), so the kind is published here
+    // and not only with the value.
+    let echo = kind == "pad" && stand_in_echoes() && !crate::modules::gameinput::host_pad_recent();
+    if echo {
+        // The keyboard and mouse's own input: the prompts' device follows it.
+        publish(KIND_KEYBOARD, param << 8, "the stand-in pad's echo: the keyboard and mouse (not a real pad)");
         ECHOES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if kind == "pad" {
+        // The title's device in use follows every real pad input (a stick
+        // held past half way is one), as on the console; the prompts'
+        // device does not: a stick axis is a look input, not a choice of
+        // device, and only takes the prompts from the keyboard and mouse
+        // after a real press (or once they are quiet).
+        if !(0x3010..=0x3013).contains(&param)
+            || stick_takes_device(
+                LAST_KIND.load(Ordering::Relaxed),
+                LAST_KEYBOARD_US.load(Ordering::Relaxed),
+                now_us(),
+                KEYBOARD_HOLD_US,
+            )
+        {
+            publish(KIND_PAD, param << 8, if param >= 0x3010 { "a real pad's stick, the keyboard and mouse quiet" } else { "a real pad's button or trigger" });
+        }
+    } else {
+        publish(KIND_KEYBOARD, param << 8, "a key, a mouse button, the wheel or the mouse moved");
+    }
+    if read_u32(LAST_INPUT) == source {
         return;
     }
     write(source, if kind == "pad" { "a pad button or stick" } else { "a key, a mouse button, the wheel or the mouse moved" });
@@ -309,7 +414,28 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::real;
+    use super::{KIND_KEYBOARD, KIND_NONE, KIND_PAD, real, stick_takes_device};
+
+    /// A pad's stick axis takes the prompts' device only when the pad already
+    /// has it, the keyboard and mouse were never used, or they have been
+    /// quiet for the hold; a button press (not this test) always does. A
+    /// stick held or drifting while the player types must not flip every
+    /// prompt to the pad's — it is a look input, not a choice of device.
+    #[test]
+    fn a_pad_stick_does_not_take_the_prompts_device_from_a_live_keyboard() {
+        const HOLD: u64 = 2_000_000;
+        // The pad already has it: a held stick keeps it.
+        assert!(stick_takes_device(KIND_PAD, 1_000_000, 1_100_000, HOLD));
+        // Nothing seen yet: the stick decides (a pad-only player).
+        assert!(stick_takes_device(KIND_NONE, 0, 5, HOLD));
+        // The keyboard and mouse just moved: the stick does not.
+        assert!(!stick_takes_device(KIND_KEYBOARD, 1_000_000, 1_100_000, HOLD));
+        assert!(!stick_takes_device(KIND_KEYBOARD, 1_000_000, 1_000_000 + HOLD - 1, HOLD));
+        // Quiet for the hold: a pad is genuinely in use.
+        assert!(stick_takes_device(KIND_KEYBOARD, 1_000_000, 1_000_000 + HOLD, HOLD));
+        // Undecided but the keyboard moved earlier (the start's "none"): the stick waits.
+        assert!(!stick_takes_device(KIND_NONE, 1_000_000, 1_000_000, HOLD));
+    }
 
     #[test]
     fn presses_moves_and_sticks_past_half_way_are_real_input() {

@@ -268,6 +268,8 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            #[cfg(feature = "diagnostics")]
+            crate::shows::retired([cpu(heap, self.slot)]);
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -452,6 +454,8 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            #[cfg(feature = "diagnostics")]
+            crate::shows::retired(slots.iter().map(|&slot| cpu(heap, slot)));
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
