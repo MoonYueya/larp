@@ -1049,6 +1049,19 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    /** \brief Gives the pool's empty heaps back to the system, but one.
+
+    Every heap is a committed allocation of the graphics kernel's; the allocator keeps one empty
+    heap for the next allocation rather than giving it back, and keeps it for the rest of the run
+    while the process is under the system's budget. A layer that made heaps at a rush on a card
+    with room keeps the memory on the card after the rush passes. This releases all of them but
+    one, so only heaps in use are held.
+
+    \param[out] pReleased The number of heaps released. May be NULL.
+    \returns The number of heaps released.
+    */
+    UINT32 ReleaseEmptyHeaps();
+
 protected:
     void ReleaseThis() override;
 

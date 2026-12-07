@@ -19,7 +19,7 @@
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
+pub(crate) use on::{WHAT, gone, heap, line, listed, retired, stale_any};
 
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
@@ -81,6 +81,44 @@ mod on {
         objects: FastMap<usize, u32>,
         stale: FastMap<usize, Stale>,
         heaps: Vec<Heap>,
+    }
+
+    impl Record {
+        fn retire(&mut self, at: usize) {
+            if let Some(shown) = self.shown.remove(&at)
+                && let Some(n) = self.objects.get_mut(&shown.object)
+            {
+                *n -= 1;
+            }
+            self.stale.remove(&at);
+        }
+    }
+
+    // The slot has left the order of live lists, but its descriptor bytes have not been overwritten.
+    pub(crate) fn retired(slots: impl IntoIterator<Item = super::D3D12_CPU_DESCRIPTOR_HANDLE>) {
+        let mut guard = record();
+        let Some(r) = guard.as_mut() else { return };
+        for slot in slots {
+            r.retire(slot.ptr);
+        }
+        STALE.store(r.stale.len(), Relaxed);
+    }
+
+    #[test]
+    fn retiring_a_slot_leaves_other_live_descriptors_tracked() {
+        let mut r = Record::default();
+        let shown = Shown { object: 10, by: "test", frame: 0 };
+        r.shown.extend([(1, shown), (2, shown)]);
+        r.objects.insert(10, 2);
+        r.stale.insert(3, Stale { shape: "test".into(), by: "test", frames: [0, 1], said: false });
+
+        r.retire(1);
+        r.retire(1);
+        r.retire(3);
+        assert_eq!(r.shown.len(), 1);
+        assert_eq!(r.shown[&2].object, 10);
+        assert_eq!(r.objects[&10], 1);
+        assert!(r.stale.is_empty());
     }
 
     static RECORD: Mutex<Option<Record>> = Mutex::new(None);

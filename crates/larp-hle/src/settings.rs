@@ -166,6 +166,13 @@ pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
 
+/// Whether the F10 settings menu is open (lock-free; the look channel's
+/// owner reads it so a stick scrolling the menu does not also turn the
+/// camera or the weapon wheel).
+pub(crate) fn menu_is_open() -> bool {
+    menu_open()
+}
+
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
 }

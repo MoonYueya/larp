@@ -429,6 +429,29 @@ impl Module {
         }
     }
 
+    pub(super) fn is_normal_f32_constant(&self, v: V) -> bool {
+        let bits = match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => bits,
+                _ => return false,
+            },
+            V::Inst(i) => {
+                let inst = &self.insts[i as usize];
+                let Op::Cast(Cast::Bitcast, src) = inst.op else { return false };
+                // An i32 immediate the module reinterprets as f32, and
+                // nothing else: a source of another width would be read
+                // from its low 32 bits alone.
+                if Some(inst.ty) != self.ty_f32 || Some(self.type_of(src)) != self.ty_i32 {
+                    return false;
+                }
+                let Some(bits) = self.int_value(src) else { return false };
+                bits as u32
+            }
+            _ => return false,
+        };
+        f32::from_bits(bits).is_normal()
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -1446,6 +1469,60 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_f32_constants_include_reinterpreted_immediates_but_not_special_values() {
+        let mut m = Module::default();
+        let block = m.new_block();
+        let f32_ty = m.float();
+        let bits = [
+            (0x3f80_0000, true),
+            (0xbf80_0000, true),
+            (0x0080_0000, true),
+            (0, false),
+            (0x8000_0000, false),
+            (1, false),
+            (0x807f_ffff, false),
+            (0x7f80_0000, false),
+            (0xff80_0000, false),
+            (0x7fc0_0001, false),
+        ];
+        for (bits, normal) in bits {
+            let float = m.f32(bits);
+            let integer = m.i32(bits);
+            let bitcast = m.cast(block, Cast::Bitcast, integer, f32_ty);
+            assert_eq!(m.is_normal_f32_constant(float), normal);
+            assert_eq!(m.is_normal_f32_constant(bitcast), normal);
+            assert!(!m.is_normal_f32_constant(integer));
+        }
+        let unknown = m.undef(f32_ty);
+        assert!(!m.is_normal_f32_constant(unknown));
+    }
+
+    #[test]
+    fn only_an_i32_bitcast_of_a_known_value_is_a_constant() {
+        let mut m = Module::default();
+        let block = m.new_block();
+        let f32_ty = m.float();
+        let i32_ty = m.int(32);
+        // A source of another width is read from its low 32 bits alone: not
+        // a constant, even where those bits are a normal f32.
+        let i64_ty = m.int(64);
+        let wide = m.int_const(i64_ty, 0x3f80_0000);
+        let wide_as_f32 = m.cast(block, Cast::Bitcast, wide, f32_ty);
+        // An instruction's result is no constant either.
+        let sum = m.bin(block, Bin::Add, wide, wide);
+        let sum_as_f32 = m.cast(block, Cast::Bitcast, sum, f32_ty);
+        // The i32 immediate the rule is about, and a destination that is not
+        // f32, both as before.
+        let one = m.i32(0x3f80_0000);
+        let one_as_f32 = m.cast(block, Cast::Bitcast, one, f32_ty);
+        let one_as_i32 = m.cast(block, Cast::Bitcast, one, i32_ty);
+        assert!(!m.is_normal_f32_constant(wide_as_f32));
+        assert!(!m.is_normal_f32_constant(sum_as_f32));
+        assert!(m.is_normal_f32_constant(one_as_f32));
+        assert!(!m.is_normal_f32_constant(one_as_i32));
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

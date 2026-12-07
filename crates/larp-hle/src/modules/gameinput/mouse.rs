@@ -60,6 +60,85 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The pad's digital buttons the mouse & keyboard's virtual pad would press
+/// for `keys` now (D-pad, A/B/X/Y, bumpers, stick clicks; no axes, no
+/// triggers), without touching the mouse, the drags or the look channel.
+/// The diagnostics' phone probe asks what the virtual pad's board carries
+/// (`LARP_INPUT_SCRIPT=press UP` and the like), which `mnk_pad` cannot be
+/// called for.
+#[cfg(feature = "diagnostics")]
+pub(super) fn virtual_buttons(keys: &[super::KeyState]) -> u32 {
+    let cfg = load_config();
+    let native_keys = crate::keymap::pad_keys_off();
+    let pad_keys: &[super::KeyState] = if native_keys { &[] } else { keys };
+    eval_buttons(&cfg, pad_keys, 0, false, false, false)
+}
+
+/// Who writes the look channel this poll: the right stick, which the camera
+/// and the weapon / radio wheel read. One owner at a time, chosen by the
+/// device that moved, so a pad's stick and the mouse never drive the same
+/// input together (the wheel selection and the camera stop fighting).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LookOwner {
+    /// Neither device moved: the pad's own stick stands as delivered and the
+    /// mouse writes its stick as before. A move by either decides the owner.
+    #[default]
+    Idle = 0,
+    Mouse = 1,
+    Pad = 2,
+}
+
+static LOOK_OWNER: AtomicU8 = AtomicU8::new(LookOwner::Idle as u8);
+
+/// The pure arbitration: the device that moved this poll owns the look
+/// channel. Neither moved: the owner stays (a held stick keeps owning).
+/// Both moved: the previous owner keeps it, a tie at the start going to the
+/// mouse (the PC first device). The pad's own stick therefore wins the first
+/// frame it is pushed, and the mouse the first frame it is moved.
+pub(crate) fn arbitrate_look(prev: LookOwner, mouse_moved: bool, pad_moved: bool) -> LookOwner {
+    match (mouse_moved, pad_moved) {
+        (true, false) => LookOwner::Mouse,
+        (false, true) => LookOwner::Pad,
+        (true, true) => match prev {
+            LookOwner::Pad => LookOwner::Pad,
+            _ => LookOwner::Mouse,
+        },
+        (false, false) => prev,
+    }
+}
+
+pub(crate) fn look_owner() -> LookOwner {
+    match LOOK_OWNER.load(Ordering::Relaxed) {
+        1 => LookOwner::Mouse,
+        2 => LookOwner::Pad,
+        _ => LookOwner::Idle,
+    }
+}
+
+pub(crate) fn set_look_owner(owner: LookOwner) {
+    LOOK_OWNER.store(owner as u8, Ordering::Relaxed);
+}
+
+/// The pad's stick owns the look channel this poll: every mouse writer of it
+/// (the emulated right stick, the direct camera, the native `MOUSE_X/Y` look)
+/// stays off, so the two never move the camera or the wheel together.
+pub(crate) fn pad_owns_look() -> bool {
+    look_owner() == LookOwner::Pad
+}
+
+/// Mouse motion is waiting for this poll (counts or a wheel notch).
+pub(crate) fn motion_pending() -> bool {
+    RAW_DX.load(Ordering::Relaxed) != 0
+        || RAW_DY.load(Ordering::Relaxed) != 0
+        || WHEEL_ACCUM.load(Ordering::Relaxed) != 0
+}
+
+/// A pad's right stick pushed past its dead zone: the pad's own look input.
+pub(crate) fn pad_stick_moved(right_x: f32, right_y: f32) -> bool {
+    right_x.abs() > 0.25 || right_y.abs() > 0.25
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -3098,6 +3177,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if (!rs_mouse_held && crate::mousehook::camera_live()) || crate::mouselook::active() {
         (0.0, 0.0)
+    } else if pad_owns_look() {
+        // The player is holding the pad's right stick this poll (the look
+        // channel's owner: `arbitrate_look`). The emulated right stick stays
+        // off, so the mouse's leftover counts do not add to or fight the
+        // stick the player is already turning with.
+        (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
@@ -3107,7 +3192,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
-    if rx == 0.0 && ry == 0.0 {
+    // Not while the pad's stick owns the look channel: its `rx, ry` are then
+    // held at rest on purpose, and the keyboard has not moved.
+    if rx == 0.0 && ry == 0.0 && !pad_owns_look() {
         (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
     }
 
@@ -3136,6 +3223,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The look channel has one device per poll: the one that moved. A held
+    /// pad stick keeps it, and the mouse only takes it back by moving.
+    #[test]
+    fn one_device_writes_the_look_channel_and_a_held_stick_keeps_it() {
+        // A move decides.
+        assert_eq!(arbitrate_look(LookOwner::Idle, true, false), LookOwner::Mouse);
+        assert_eq!(arbitrate_look(LookOwner::Idle, false, true), LookOwner::Pad);
+        // Neither moved: the owner stays (the held stick keeps owning).
+        assert_eq!(arbitrate_look(LookOwner::Pad, false, false), LookOwner::Pad);
+        assert_eq!(arbitrate_look(LookOwner::Mouse, false, false), LookOwner::Mouse);
+        // Both: the previous owner keeps it; a tie at the start goes to the mouse.
+        assert_eq!(arbitrate_look(LookOwner::Pad, true, true), LookOwner::Pad);
+        assert_eq!(arbitrate_look(LookOwner::Mouse, true, true), LookOwner::Mouse);
+        assert_eq!(arbitrate_look(LookOwner::Idle, true, true), LookOwner::Mouse);
+
+        // The stick's dead zone: a drift at rest does not claim the channel.
+        assert!(!pad_stick_moved(0.24, -0.24));
+        assert!(pad_stick_moved(0.0, 0.26));
+    }
 
     #[test]
     #[cfg(windows)]

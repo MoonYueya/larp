@@ -72,9 +72,13 @@
 //!   `crate::keymap::pad_keys_off`); `pad` shows the pad's button. With the pad
 //!   in use the title's own icon is returned, untouched.
 //!
-//! The device: `LARP_PROMPT_DEVICE=auto` (default: the title's device in use;
-//! a `PAD_*` last input counts as the keyboard when the host has no pad,
-//! since only the keyboard's stand-in pad can send it), `kbm` or `pad`.
+//! The device: `LARP_PROMPT_DEVICE=auto` (default): the device of the last
+//! real input (`crate::lastinput`'s published kind: a key, the mouse or the
+//! keyboard's stand-in pad's echo is the keyboard's; a real pad's press the
+//! pad's), decided at every prompt, so a switch shows on the next one drawn;
+//! with that off, the title's device in use (`[0xab7b114]`, and a `PAD_*`
+//! last input counts as the keyboard when the host has no pad, since only
+//! the keyboard's stand-in pad can send it). `kbm` or `pad` force one.
 //!
 //! What is written of the title's: the order of two entries of the
 //! temporary vector `0x50c420` keeps on its own stack (after `VirtualQuery`
@@ -545,55 +549,113 @@ fn is_key_or_mouse(param: u32) -> bool {
 // ---------------------------------------------------------------------------
 
 /// 0 = not decided yet, 1 = keyboard and mouse, 2 = pad.
-static LAST_DEVICE: AtomicU8 = AtomicU8::new(0);
+const DEVICE_NOT_DECIDED: u8 = 0;
+const DEVICE_KEYBOARD: u8 = 1;
+const DEVICE_PAD: u8 = 2;
+static LAST_DEVICE: AtomicU8 = AtomicU8::new(DEVICE_NOT_DECIDED);
 
-/// Whether the keyboard and mouse are in use, as the title says ([`DeviceMode`]):
-/// a key, the mouse or the cursor last -> keyboard; a pad input last -> the
-/// pad, but from the keyboard only for a real pad's press (a host pad active
-/// in the last 0.3 s, `gameinput::host_pad_recent`) while the stand-in pad
-/// can echo the keyboard (`crate::lastinput::stand_in_echoes`); from the pad it stays the
-/// pad while the last input is the pad.
-fn keyboard_in_use() -> bool {
-    let (kbm, last, why) = match *DEVICE_MODE {
-        DeviceMode::Kbm => (true, 0, "LARP_PROMPT_DEVICE=kbm"),
-        DeviceMode::Pad => (false, 0, "LARP_PROMPT_DEVICE=pad"),
-        DeviceMode::Auto => {
-            let last = read_u32(LAST_INPUT_FRAME);
-            let host_pad = HOST_PAD.load(Ordering::Relaxed);
-            match (last >> 8) & 0xf000 {
-                _ if last == 0 => (!host_pad, last, "no input yet: the host's pads at start"),
-                0x0000 | 0x1000 | 0x2000 => (true, last, "the title's last input is a key, the mouse or the cursor"),
-                0x3000 if crate::lastinput::active() => {
-                    (false, last, "the title's last input is the pad (crate::lastinput keeps it to real input: the stand-in pad's echo left out)")
+/// The device a prompt's icons follow ([`DeviceMode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptDevice {
+    Keyboard,
+    Pad,
+}
+
+impl PromptDevice {
+    fn is_keyboard(self) -> bool {
+        self == Self::Keyboard
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Keyboard => "keyboard+mouse",
+            Self::Pad => "pad",
+        }
+    }
+}
+
+/// The device a prompt's icons follow, decided at each prompt, pure.
+///
+/// `last_real` is the device that produced the last real input the layer
+/// saw (`crate::lastinput::last_device_is_keyboard`: `Some(true)` the
+/// keyboard and mouse, `Some(false)` the pad, `None` none yet). It wins: the
+/// last device with real input's icons are the ones drawn, including when
+/// both are in use (a pad press after a key shows the pad's, a key after the
+/// pad's shows the keys), and the keyboard's stand-in pad's echo counts as
+/// the keyboard and mouse (it presses only for them). With `None` (the
+/// layer's last input off, or nothing real seen yet), the title's own device
+/// in use `[0xab7b114]` (`title_last`) is read: a key, the mouse or the
+/// cursor is the keyboard's; a pad source follows the same rules as before
+/// (a real pad's press, `host_pad_recent`, is the pad; the stand-in pad's
+/// echo, while it still presses for the keyboard, is the keyboard's; with
+/// nothing to tell, as before).
+fn prompt_device(
+    mode: DeviceMode,
+    last_real: Option<bool>,
+    title_last: u32,
+    host_pad_at_start: bool,
+    host_pad_recent: bool,
+    stand_in_echoes: bool,
+    last_decided: u8,
+) -> (PromptDevice, &'static str) {
+    match (mode, last_real) {
+        (DeviceMode::Kbm, _) => (PromptDevice::Keyboard, "LARP_PROMPT_DEVICE=kbm"),
+        (DeviceMode::Pad, _) => (PromptDevice::Pad, "LARP_PROMPT_DEVICE=pad"),
+        (DeviceMode::Auto, Some(true)) => {
+            (PromptDevice::Keyboard, "the last real input the layer saw is a key or the mouse (crate::lastinput)")
+        }
+        (DeviceMode::Auto, Some(false)) => {
+            (PromptDevice::Pad, "the last real input the layer saw is the pad (crate::lastinput: the stand-in pad's echo left out)")
+        }
+        (DeviceMode::Auto, None) => {
+            let (kbm, why) = match (title_last >> 8) & 0xf000 {
+                _ if title_last == 0 => (!host_pad_at_start, "no input yet: the host's pads at start"),
+                0x0000 | 0x1000 | 0x2000 => (true, "the title's last input is a key, the mouse or the cursor"),
+                0x3000 if !stand_in_echoes => {
+                    (false, "the title's last input is the pad (the stand-in pad sends nothing for the keyboard and mouse: N5)")
                 }
-                0x3000 if !crate::lastinput::stand_in_echoes() => {
-                    (false, last, "the title's last input is the pad (the stand-in pad sends nothing for the keyboard and mouse: N5)")
+                0x3000 if host_pad_recent => {
+                    (false, "the title's last input is the pad, and a host pad pressed something in the last 0.3 s")
                 }
-                0x3000 if crate::modules::gameinput::host_pad_recent() => {
-                    (false, last, "the title's last input is the pad, and a host pad pressed something in the last 0.3 s")
-                }
-                0x3000 if LAST_DEVICE.load(Ordering::Relaxed) == 2 => (false, last, "the title's last input is the pad: as before"),
+                0x3000 if last_decided == DEVICE_PAD => (false, "the title's last input is the pad: as before"),
                 0x3000 => (
                     true,
-                    last,
                     "the title's last input is the pad, but no host pad pressed anything: the stand-in pad's echo of the keyboard/mouse",
                 ),
-                _ => match LAST_DEVICE.load(Ordering::Relaxed) {
-                    2 => (false, last, "another source: as before"),
-                    _ => (true, last, "another source: as before"),
+                _ => match last_decided {
+                    DEVICE_PAD => (false, "another source: as before"),
+                    _ => (true, "another source: as before"),
                 },
-            }
+            };
+            (if kbm { PromptDevice::Keyboard } else { PromptDevice::Pad }, why)
         }
-    };
-    let now = if kbm { 1 } else { 2 };
+    }
+}
+
+/// Whether the keyboard and mouse are in use, as [`prompt_device`] says
+/// ([`DeviceMode`]), read now: the last real input's device
+/// (`crate::lastinput`) wins, else the title's device in use.
+fn keyboard_in_use() -> bool {
+    let title_last = read_u32(LAST_INPUT_FRAME);
+    let (device, why) = prompt_device(
+        *DEVICE_MODE,
+        crate::lastinput::last_device_is_keyboard(),
+        title_last,
+        HOST_PAD.load(Ordering::Relaxed),
+        crate::modules::gameinput::host_pad_recent(),
+        crate::lastinput::stand_in_echoes(),
+        LAST_DEVICE.load(Ordering::Relaxed),
+    );
+    let kbm = device.is_keyboard();
+    let now = if kbm { DEVICE_KEYBOARD } else { DEVICE_PAD };
     if LAST_DEVICE.swap(now, Ordering::Relaxed) != now {
         tracing::info!(
-            device = if kbm { "keyboard+mouse" } else { "pad" },
+            device = device.label(),
             why,
-            last_input = format_args!("{last:#010x}"),
-            source = %param_label(last >> 8),
+            last_input = format_args!("{title_last:#010x}"),
+            source = %param_label(title_last >> 8),
             frame = larp_gpu::frame::current(),
-            "prompt icons: the device the prompts follow changed ([0xab7b114], the title's device in use)"
+            "prompt icons: the device the prompts follow changed (the last real input, crate::lastinput; else [0xab7b114], the title's device in use)"
         );
     }
     kbm
@@ -1524,8 +1586,8 @@ fn summary_if_due() {
         actions,
         lines_in_run = lines,
         device = match LAST_DEVICE.load(Ordering::Relaxed) {
-            1 => "keyboard+mouse",
-            2 => "pad",
+            DEVICE_KEYBOARD => "keyboard+mouse",
+            DEVICE_PAD => "pad",
             _ => "not decided",
         },
         frame = larp_gpu::frame::current(),
@@ -1675,5 +1737,30 @@ mod tests {
         assert!(!is_key_or_mouse(0x2000));
         assert!(!is_key_or_mouse(0x3005));
         assert!(!is_key_or_mouse(0xf000));
+    }
+
+    /// A prompt's icon set is the device of the last real input, decided at
+    /// that prompt: a pad-only player sees the pad's, a keyboard-only one the
+    /// keys', and a player who switches devices sees the switch on the next
+    /// prompt. Both in use: the last one wins (a pad press after a key shows
+    /// the pad's, a key after the pad's shows the keys).
+    #[test]
+    fn a_prompts_icon_set_is_the_device_of_the_last_real_input_and_switches_at_each_prompt() {
+        use super::{DeviceMode, PromptDevice, prompt_device};
+        let auto = DeviceMode::Auto;
+        let pad_source = 0x3000 << 8; // PAD_LUP
+        let key_source = 0x52 << 8; // KEY_R
+        // Only one device in use: its icons.
+        assert_eq!(prompt_device(auto, Some(false), 0, true, false, false, 0).0, PromptDevice::Pad);
+        assert_eq!(prompt_device(auto, Some(true), 0, false, false, true, 0).0, PromptDevice::Keyboard);
+        // Both in use: the last real input wins, re-decided at each prompt.
+        assert_eq!(prompt_device(auto, Some(false), pad_source, true, true, false, 1).0, PromptDevice::Pad);
+        assert_eq!(prompt_device(auto, Some(true), key_source, true, true, false, 2).0, PromptDevice::Keyboard);
+        // A forced mode ignores the last input.
+        assert_eq!(prompt_device(DeviceMode::Pad, Some(true), key_source, false, false, true, 1).0, PromptDevice::Pad);
+        assert_eq!(prompt_device(DeviceMode::Kbm, Some(false), pad_source, true, false, false, 2).0, PromptDevice::Keyboard);
+        // Without the layer's last input, the title's device in use is read.
+        assert_eq!(prompt_device(auto, None, pad_source, false, true, true, 0).0, PromptDevice::Pad);
+        assert_eq!(prompt_device(auto, None, key_source, false, false, true, 0).0, PromptDevice::Keyboard);
     }
 }

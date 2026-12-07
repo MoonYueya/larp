@@ -409,40 +409,29 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
-}
-
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn twin_resource(this: This) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(twin.colour.texture.clone())
+}
+
+/// The texture of the twin of the depth plane of `this`, a depth texture
+/// with a stencil plane, for the unordered access views of that plane.
+pub(crate) fn twin_plane_resource(this: This) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    if this.is_null() {
+        return None;
     }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    let (_, twin) = hosted(this, true)?;
+    let twin = twin?;
+    let plane = twin.plane.as_ref()?;
+    #[cfg(feature = "diagnostics")]
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(plane.texture.clone())
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -488,8 +477,7 @@ fn twin_texture(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
+    // SAFETY: the description has the host layout, as in `host_texture`; the out pointer is ours.
     let made = unsafe {
         host.device.CreateCommittedResource(
             &heap,
@@ -509,10 +497,10 @@ fn twin_texture(
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-    crate::host::name(&texture, || {
-        format!("depth twin {}x{} f{}", d.width, d.height, d.format)
-    });
+    crate::host::name(&texture, || format!("depth twin {}x{} f{}", d.width, d.height, d.format));
     crate::host::note_texture("depth twin", &texture);
+    // Bindings and in-flight lists can still own the texture after its depth resource goes away.
+    let colour = std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS));
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -580,7 +568,7 @@ fn twin_texture(
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour,
         through,
         through_rows,
         plane,

@@ -744,6 +744,16 @@ fn send_look_motion(base: usize) {
     let device = base + KBM_DEVICE;
     // SAFETY: the title's sender (bytes compared at install).
     let value_event = unsafe { std::mem::transmute::<usize, ValueEventFn>(base + VALUE_EVENT) };
+    // The pad's right stick owns the look channel this poll
+    // (`crate::modules::gameinput::mouse::arbitrate_look`): the counts are
+    // dropped, so the camera or the scope sees the stick alone and does not
+    // take a straggling `MOUSE_X/Y` on top of it (the scope felt wrong
+    // because both wrote `INPUT_LOOK_LR/UD`).
+    if crate::modules::gameinput::mouse::pad_owns_look() {
+        MOTION_X.store(0, Ordering::Relaxed);
+        MOTION_Y.store(0, Ordering::Relaxed);
+        return;
+    }
     let dx = MOTION_X.swap(0, Ordering::Relaxed);
     let dy = MOTION_Y.swap(0, Ordering::Relaxed);
     DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);

@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_release_empty(heaps: *mut c_void) -> u32;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -188,4 +189,17 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Gives every empty heap of the pools back to the system but one, and
+/// answers how many went (0 before the first texture). The allocator keeps
+/// one empty heap for the next texture and, under the system's budget,
+/// never gives it back: a rush that made heaps then holds the card's
+/// memory after it passes, and the card stays at its budget with the free
+/// space in heaps nothing uses. `crate::mips::Store::trim` asks this while
+/// the card's use is past the layer's target.
+pub(crate) fn release_empty() -> u32 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_release_empty(allocator.0) }
 }

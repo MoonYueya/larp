@@ -1,65 +1,82 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Foundation::E_INVALIDARG;
 
 use super::{Fallback, with_rect_fallback};
 
-/// What a creation does: made, refused by the host, or passed over
-/// because its blob is on disk (`super::super::blobs::unless_on_disk`).
+/// What a creation does when the host actually makes it.
 #[derive(Clone, Copy)]
 enum Outcome {
     Made,
     Refused,
-    PassedOver,
 }
 
-/// Runs [`with_rect_fallback`] with creations that end as `outcomes`, in
-/// order; returns how it ended, the stages asked for, and the retries.
-fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
-    // Like `super::super::blobs::passed_over`: about the last creation.
-    let passed = Cell::new(false);
+/// The entry a creation of `with_gs` is looked up by (`host.rs`, `name`).
+fn entry(with_gs: bool) -> &'static str {
+    if with_gs { "gs" } else { "plain" }
+}
+
+/// Runs [`with_rect_fallback`] as `host.rs` calls it: the primary entry is
+/// checked first (`pass_over_if_on_disk`), then each attempt's creation.
+/// `on_disk` names the entries a warm start leaves on disk — a creation for
+/// one of those would load it and make the pipeline (`super::super::blobs::
+/// pipeline_in`), so it must never be asked. Returns how it ended, the
+/// stages asked for, and the retries.
+fn run(gs: bool, on_disk: &[&'static str], outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
+    let names: HashSet<String> = on_disk.iter().map(|n| (*n).to_owned()).collect();
+    let passed_over = |name: &str| names.contains(name);
+    // The caller's check, before it builds the description (`host.rs`).
+    if passed_over(entry(gs)) {
+        return (Fallback::PassedOver, Vec::new(), 0);
+    }
     let asked = RefCell::new(Vec::new());
     let retries = Cell::new(0);
     let made = with_rect_fallback(
         gs,
         |with_gs| {
+            assert!(
+                !passed_over(entry(with_gs)),
+                "a creation was asked for {} while its entry was on disk: it would have loaded and made it",
+                entry(with_gs)
+            );
             let mut asked = asked.borrow_mut();
             let outcome = outcomes[asked.len()];
             asked.push(with_gs);
-            passed.set(matches!(outcome, Outcome::PassedOver));
             match outcome {
                 Outcome::Made => Ok(7),
                 Outcome::Refused => Err(E_INVALIDARG.into()),
-                Outcome::PassedOver => Err(E_ABORT.into()),
             }
         },
-        || passed.get(),
+        |with_gs| entry(with_gs).to_owned(),
+        passed_over,
         || retries.set(retries.get() + 1),
     );
     (made, asked.into_inner(), retries.get())
 }
 
 #[test]
-fn the_fallback_without_the_geometry_stage_passed_over_is_not_refused() {
-    // The geometry stage refused, the pipeline without it on disk: a warm
-    // start, nothing for the host to refuse.
-    let (made, asked, retries) = run(true, &[Outcome::Refused, Outcome::PassedOver]);
+fn the_fallback_without_the_geometry_stage_on_disk_is_passed_over_before_making_it() {
+    // The geometry stage refused and the pipeline without it on disk (a warm
+    // start): its creation must not be asked, or it would load the blob and
+    // make the very object this path exists to skip.
+    let (made, asked, retries) = run(true, &["plain"], &[Outcome::Refused]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
-    assert_eq!(asked, [true, false]);
+    assert_eq!(asked, [true]);
     assert_eq!(retries, 1);
 }
 
 #[test]
-fn a_pipeline_passed_over_with_the_geometry_stage_is_not_tried_without_it() {
-    let (made, asked, retries) = run(true, &[Outcome::PassedOver]);
+fn a_pipeline_on_disk_with_the_geometry_stage_is_not_tried_without_it() {
+    let (made, asked, retries) = run(true, &["gs"], &[]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
-    assert_eq!(asked, [true]);
+    assert!(asked.is_empty());
     assert_eq!(retries, 0);
 }
 
 #[test]
 fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
-    let (made, asked, retries) = run(true, &[Outcome::Refused, Outcome::Made]);
+    let (made, asked, retries) = run(true, &[], &[Outcome::Refused, Outcome::Made]);
     assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
     assert_eq!(asked, [true, false]);
     assert_eq!(retries, 1);
@@ -67,7 +84,9 @@ fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
 
 #[test]
 fn refused_with_and_without_the_geometry_stage_is_refused() {
-    let (made, asked, _) = run(true, &[Outcome::Refused, Outcome::Refused]);
+    // Neither entry is on disk, so both errors are the host's own refusals:
+    // the second must not be reported as passed over.
+    let (made, asked, _) = run(true, &[], &[Outcome::Refused, Outcome::Refused]);
     assert!(
         matches!(made, Fallback::Refused(ref e) if e.code() == E_INVALIDARG),
         "{made:?}"
@@ -77,7 +96,7 @@ fn refused_with_and_without_the_geometry_stage_is_refused() {
 
 #[test]
 fn a_pipeline_made_with_the_geometry_stage_keeps_it() {
-    let (made, asked, retries) = run(true, &[Outcome::Made]);
+    let (made, asked, retries) = run(true, &[], &[Outcome::Made]);
     assert!(matches!(made, Fallback::Made(7, true)), "{made:?}");
     assert_eq!(asked, [true]);
     assert_eq!(retries, 0);
@@ -85,10 +104,8 @@ fn a_pipeline_made_with_the_geometry_stage_keeps_it() {
 
 #[test]
 fn without_a_geometry_stage_a_refusal_is_not_retried() {
-    let (made, asked, retries) = run(false, &[Outcome::Refused]);
+    let (made, asked, retries) = run(false, &[], &[Outcome::Refused]);
     assert!(matches!(made, Fallback::Refused(_)), "{made:?}");
     assert_eq!(asked, [false]);
     assert_eq!(retries, 0);
-    let (made, ..) = run(false, &[Outcome::PassedOver]);
-    assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }

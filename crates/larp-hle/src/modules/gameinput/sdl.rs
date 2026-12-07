@@ -36,7 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, SOURCE_NONE, SOURCE_SDL, Source, UP, VIEW, X, Y, host,
+    lock, note_slot_source,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -235,8 +236,10 @@ impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
+            note_slot_source(slot, SOURCE_NONE);
             return None;
         };
+        note_slot_source(slot, SOURCE_SDL);
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
     }

@@ -193,3 +193,14 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+// Gives every empty heap of the pools back to the system but one, and answers how many went. The
+// layer calls this while the card's use is past its target: the allocator otherwise keeps one
+// empty heap for the next texture and never gives it back while the process is under the system's
+// budget, so a rush that made heaps keeps the memory on the card after it passes (`texheap`).
+extern "C" UINT32 larp_d3d12ma_release_empty(Heaps* heaps) {
+    UINT32 released = 0;
+    for (D3D12MA::Pool* pool : heaps->pools)
+        released += pool->ReleaseEmptyHeaps();
+    return released;
+}

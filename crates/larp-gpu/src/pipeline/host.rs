@@ -599,29 +599,38 @@ enum Fallback<T> {
 
 /// A graphics pipeline by `make(with_gs)`: with the rectangle geometry
 /// stage if `gs`, once more without it (after `retrying`) if the host
-/// refused that. A creation `passed_over` says was passed over, the first
-/// or the one without the geometry stage, is neither tried again nor
-/// refused.
+/// refused that. An attempt whose entry `passed_over` says is on disk,
+/// the first or the one without the geometry stage, is not made: the
+/// creation would load it (`super::blobs::pipeline_in`), so it is asked
+/// before each attempt.
 fn with_rect_fallback<T>(
     gs: bool,
     mut make: impl FnMut(bool) -> windows::core::Result<T>,
-    passed_over: impl Fn() -> bool,
+    name: impl Fn(bool) -> String,
+    passed_over: impl Fn(&str) -> bool,
     retrying: impl FnOnce(),
 ) -> Fallback<T> {
     let made = make(gs);
-    if made.is_err() && passed_over() {
+    if made.is_err() && passed_over(&name(gs)) {
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
         Err(_) if gs => {
             retrying();
+            // A warm start: the entry without the geometry stage may be on
+            // disk too. Checked before the creation, which would load it
+            // and make the pipeline anyway (`super::blobs::pipeline_in`).
+            if passed_over(&name(false)) {
+                return Fallback::PassedOver;
+            }
             (make(false), false)
         }
         made => (made, gs),
     };
+    // An error here is the host's own refusal: an entry on disk was
+    // answered above, before it could be made.
     match made {
         Ok(pso) => Fallback::Made(pso, gs),
-        Err(_) if passed_over() => Fallback::PassedOver,
         Err(e) => Fallback::Refused(e),
     }
 }
@@ -1055,7 +1064,8 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            |with_gs| name(rect_gs.as_ref().filter(|_| with_gs)),
+            super::blobs::pass_over_if_on_disk,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();

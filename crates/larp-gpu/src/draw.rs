@@ -359,6 +359,75 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+const BLUR_PIXEL_HASH: &str = "f727a54090bff05e";
+
+/// A colour slot as bound, not the title target's resource base size.
+#[cfg(feature = "diagnostics")]
+struct BlurRtv {
+    format: i32,
+    mip: u32,
+    extent: Option<(u64, u32)>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl BlurRtv {
+    fn of(view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>, resource: Option<D3D12_RESOURCE_DESC>) -> Self {
+        let (mip, slices, elements) = match view {
+            // SAFETY: each union member is selected by the view's dimension.
+            Some(d) => unsafe {
+                match d.ViewDimension {
+                    D3D12_RTV_DIMENSION_BUFFER => (0, None, Some(d.Anonymous.Buffer.NumElements)),
+                    D3D12_RTV_DIMENSION_TEXTURE1D => (d.Anonymous.Texture1D.MipSlice, None, None),
+                    D3D12_RTV_DIMENSION_TEXTURE2D => (d.Anonymous.Texture2D.MipSlice, None, None),
+                    D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                        let a = d.Anonymous.Texture1DArray;
+                        (a.MipSlice, Some((a.FirstArraySlice, a.ArraySize)), None)
+                    }
+                    D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                        let a = d.Anonymous.Texture2DArray;
+                        (a.MipSlice, Some((a.FirstArraySlice, a.ArraySize)), None)
+                    }
+                    D3D12_RTV_DIMENSION_TEXTURE3D => {
+                        let v = d.Anonymous.Texture3D;
+                        (v.MipSlice, Some((v.FirstWSlice, v.WSize)), None)
+                    }
+                    // Default and multisampled views select mip zero.
+                    _ => (0, None, None),
+                }
+            },
+            None => (0, None, None),
+        };
+        let format = view.map(|v| v.Format).or_else(|| resource.map(|r| r.Format)).unwrap_or_default();
+        let extent = resource.and_then(|r| {
+            // Mirror Host::rtv's in_texture check for the dimensions it
+            // validates. It binds a typed null on invalid mips or slices.
+            let mut depth = u32::from(r.DepthOrArraySize).max(1);
+            if view.is_some_and(|v| v.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE3D) {
+                depth = (depth >> mip.min(31)).max(1);
+            }
+            if mip >= u32::from(r.MipLevels).max(1)
+                || slices.is_some_and(|(first, count)| first >= depth || (count != u32::MAX && (count == 0 || count > depth - first)))
+            {
+                return None;
+            }
+            Some(elements.map_or_else(
+                || ((r.Width >> mip.min(63)).max(1), (r.Height >> mip.min(31)).max(1)),
+                |n| (u64::from(n), 1),
+            ))
+        });
+        Self { format: format.0, mip, extent }
+    }
+}
+
+/// At most one recorded sample process-wide per 120-present window. An
+/// older recording thread cannot reopen a window claimed by a newer one.
+#[cfg(feature = "diagnostics")]
+fn claim_blur_window(last: &AtomicU64, recording_window: u64) -> bool {
+    let bucket = recording_window.saturating_sub(1) / 120 + 1;
+    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seen| (seen < bucket).then_some(bucket)).is_ok()
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -400,6 +469,12 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// One entry per actual OM slot, including typed nulls, with card times on.
+    #[cfg(feature = "diagnostics")]
+    blur_rtvs: Vec<BlurRtv>,
+    /// Whether the pipeline used by the last bind runs the watched pixel shader.
+    #[cfg(feature = "diagnostics")]
+    blur_bound: bool,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -2282,6 +2357,10 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            #[cfg(feature = "diagnostics")]
+            blur_rtvs,
+            #[cfg(feature = "diagnostics")]
+            blur_bound,
             viewports,
             scissors,
             hud_scissors,
@@ -2342,6 +2421,11 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        #[cfg(feature = "diagnostics")]
+        {
+            blur_rtvs.reuse();
+            *blur_bound = false;
+        }
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -2694,6 +2778,12 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        #[cfg(feature = "diagnostics")]
+        let sample_rtvs = crate::cardzones::times();
+        #[cfg(feature = "diagnostics")]
+        if sample_rtvs {
+            self.blur_rtvs.clear();
+        }
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2706,6 +2796,10 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
+                    #[cfg(feature = "diagnostics")]
+                    if sample_rtvs {
+                        self.blur_rtvs.push(BlurRtv::of(Some(&desc), None));
+                    }
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
                 }
                 continue;
@@ -2713,7 +2807,14 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            let desc = record.desc();
+            #[cfg(feature = "diagnostics")]
+            if sample_rtvs {
+                // Targets can be set before the PSO. Cache just the CPU
+                // description of the live host object, never look it up at a draw.
+                self.blur_rtvs.push(BlurRtv::of(desc.as_ref(), Some(unsafe { texture.GetDesc() })));
+            }
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -3201,10 +3302,17 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        let by_pipeline = compute || crate::cardzones::draws_by_pipeline();
+        if by_pipeline {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            self.blur_bound = !compute
+                && by_pipeline
+                && p.stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == BLUR_PIXEL_HASH);
         }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
@@ -5018,6 +5126,8 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    #[cfg(feature = "diagnostics")]
+                    self.note_blur_draw(list, None, false, || format!("mesh {x}x1x1"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -6347,6 +6457,47 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// The slices actually passed to RSSetViewports/RSSetScissorRects for
+    /// this draw, including the transient HUD/frontend overrides.
+    #[cfg(feature = "diagnostics")]
+    fn blur_raster<'a>(&'a self, viewport: Option<&'a D3D12_VIEWPORT>, hud: bool) -> (&'a [D3D12_VIEWPORT], &'a [RECT]) {
+        (
+            viewport.map_or(self.viewports.as_slice(), std::slice::from_ref),
+            if hud { &self.hud_scissors } else { &self.scissors },
+        )
+    }
+
+    /// Sample the CPU state of a draw that made it to the host list. The
+    /// recording window counts presents, not the frame that will display it.
+    #[cfg(feature = "diagnostics")]
+    fn note_blur_draw(&self, list: &HostList, viewport: Option<&D3D12_VIEWPORT>, hud: bool, what: impl FnOnce() -> String) {
+        if !self.blur_bound {
+            return;
+        }
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let recording_window = crate::queue::presented() + 1;
+        if !claim_blur_window(&LAST, recording_window) {
+            return;
+        }
+        crate::cardzones::blur_sampled(list);
+        let (viewports, scissors) = self.blur_raster(viewport, hud);
+        // Tuple index is the bound OM slot. None is a typed null's extent.
+        let rtvs: Vec<_> = self.blur_rtvs.iter().map(|t| (t.format, t.mip, t.extent)).collect();
+        tracing::info!(
+            pixel_hash = BLUR_PIXEL_HASH,
+            recording_window,
+            list_id = list.id(),
+            list = format_args!("{:#x}", std::ptr::from_ref(list) as usize),
+            host_command = %what(),
+            topology = self.topology,
+            viewports = ?viewports,
+            scissors = ?scissors,
+            rtv_format_mip_extent = ?rtvs,
+            has_depth = self.depth != 0,
+            "blur workload: recorded"
+        );
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6396,6 +6547,10 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            #[cfg(feature = "diagnostics")]
+            self.note_blur_draw(list, frontend.as_ref(), hud.is_some(), || {
+                format!("draw {count}x{instances} from {from} instance {first_instance}")
+            });
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6679,6 +6834,10 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            #[cfg(feature = "diagnostics")]
+            self.note_blur_draw(list, hud.as_ref(), hud.is_some(), || {
+                format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
+            });
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6897,6 +7056,12 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        #[cfg(feature = "diagnostics")]
+        if kind != DISPATCH {
+            self.note_blur_draw(list, None, false, || {
+                format!("indirect kind {kind} max {max} stride {stride} count_buffer {}", counter.is_some())
+            });
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7500,9 +7665,10 @@ fn describe(view: Option<&View>) -> String {
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {
-            // Read through the kernel, not in place.
+            // The bytes are read only to format this line, so with
+            // `read_title` (no count of reads inside GPU-owned buffers).
             let mut bytes = [0u8; 16];
-            crate::host::read_into(*address as *const u8, &mut bytes);
+            crate::host::read_title(*address as *const u8, &mut bytes);
             let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap_or_default()));
             format!("Constant({address:#x}, {size}) {v:?}")
         }
@@ -7619,6 +7785,63 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod blur_workload_tests {
+    use super::*;
+
+    #[test]
+    fn uses_host_viewport_and_scissor_overrides_independently() {
+        let authored = D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..Default::default() };
+        let override_view = D3D12_VIEWPORT { Width: 1920.0, Height: 1080.0, ..authored };
+        let mut state = State::default();
+        state.viewports.extend([authored, authored]);
+        state.scissors.push(RECT { left: 10, top: 20, right: 30, bottom: 40 });
+        map_hud_scissors_into(&mut state.hud_scissors, &state.scissors, override_view);
+        let (v, s) = state.blur_raster(None, false);
+        assert_eq!((v.len(), v[0].Width, s[0].right), (2, 3840.0, 30));
+        let (v, s) = state.blur_raster(Some(&override_view), false);
+        assert_eq!((v.len(), v[0].Width, s[0].right), (1, 1920.0, 30));
+        let (v, s) = state.blur_raster(Some(&override_view), true);
+        assert_eq!((v.len(), v[0].Width, s[0].right), (1, 1920.0, 15));
+    }
+
+    #[test]
+    fn reports_effective_mip_extents_and_typed_nulls() {
+        let resource = D3D12_RESOURCE_DESC {
+            Width: 1921, Height: 1081, DepthOrArraySize: 2, MipLevels: 4, Format: DXGI_FORMAT(27),
+            ..Default::default()
+        };
+        let array_view = |mip, first| D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(28),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: first, ArraySize: 1, PlaneSlice: 0 },
+            },
+        };
+        let zero = BlurRtv::of(None, Some(resource));
+        assert_eq!((zero.format, zero.mip, zero.extent), (27, 0, Some((1921, 1081))));
+        let view = array_view(2, 1);
+        let mip = BlurRtv::of(Some(&view), Some(resource));
+        assert_eq!((mip.format, mip.mip, mip.extent), (28, 2, Some((480, 270))));
+        let null = BlurRtv::of(Some(&view), None);
+        assert_eq!((null.format, null.mip, null.extent), (28, 2, None));
+        assert_eq!(BlurRtv::of(Some(&array_view(4, 1)), Some(resource)).extent, None);
+        assert_eq!(BlurRtv::of(Some(&array_view(2, 2)), Some(resource)).extent, None);
+    }
+
+    #[test]
+    fn claims_one_sample_per_window_without_reopening_old_windows() {
+        let last = AtomicU64::new(0);
+        assert!(claim_blur_window(&last, 1));
+        assert!(!claim_blur_window(&last, 120));
+        assert!(claim_blur_window(&last, 121));
+        assert!(!claim_blur_window(&last, 120));
+        assert!(!claim_blur_window(&last, 121));
+        assert!(claim_blur_window(&last, 360));
+        assert!(claim_blur_window(&last, 601));
     }
 }
 

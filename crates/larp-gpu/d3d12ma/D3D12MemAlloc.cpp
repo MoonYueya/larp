@@ -5816,6 +5816,11 @@ public:
 
     HRESULT CreateMinBlocks();
     bool IsEmpty();
+    // Gives every empty block but the first back to the system, and counts them in `outReleased`.
+    // Called by the layer while its use is past its target: `Free` keeps one empty block for the
+    // next allocation and never gives it back while the budget holds (line 8721), so a heap made at
+    // a rush on a card with room stays on the card for the rest of the run.
+    void ReleaseEmptyBlocks(UINT32* outReleased);
 
     HRESULT Allocate(
         UINT64 size,
@@ -6142,6 +6147,7 @@ public:
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
     void SetName(LPCWSTR Name);
+    UINT32 ReleaseEmptyHeaps();
 
 private:
     AllocatorPimpl* m_Allocator; // Externally owned object.
@@ -8653,6 +8659,44 @@ bool BlockVector::IsEmpty()
     return m_Blocks.empty();
 }
 
+void BlockVector::ReleaseEmptyBlocks(UINT32* outReleased)
+{
+    *outReleased = 0;
+    // Blocks to delete, dropped outside the lock: the host's release of a heap.
+    Vector<NormalBlock*> dead(m_hAllocator->GetAllocs());
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        // One empty block is kept: the next allocation takes it rather than making a heap, so a
+        // run of frames that make and let go one texture does not make and release a heap each.
+        bool keptOne = false;
+        for (size_t i = m_Blocks.size(); i--; )
+        {
+            NormalBlock* const pBlock = m_Blocks[i];
+            if (!pBlock->m_pMetadata->IsEmpty() || m_Blocks.size() <= m_MinBlockCount)
+                continue;
+            if (!keptOne)
+            {
+                keptOne = true;
+                continue;
+            }
+            Remove(pBlock);
+            dead.push_back(pBlock);
+            (*outReleased)++;
+        }
+        m_HasEmptyBlock = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i]->m_pMetadata->IsEmpty())
+            {
+                m_HasEmptyBlock = true;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < dead.size(); ++i)
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), dead[i]);
+}
+
 HRESULT BlockVector::Allocate(
     UINT64 size,
     UINT64 alignment,
@@ -9801,6 +9845,18 @@ void PoolPimpl::AddDetailedStatistics(DetailedStatistics& inoutStats)
 {
     m_BlockVector->AddDetailedStatistics(inoutStats);
     m_CommittedAllocations.AddDetailedStatistics(inoutStats);
+}
+
+UINT32 Pool::ReleaseEmptyHeaps()
+{
+    return m_Pimpl->ReleaseEmptyHeaps();
+}
+
+UINT32 PoolPimpl::ReleaseEmptyHeaps()
+{
+    UINT32 released = 0;
+    m_BlockVector->ReleaseEmptyBlocks(&released);
+    return released;
 }
 
 void PoolPimpl::SetName(LPCWSTR Name)

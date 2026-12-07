@@ -26,6 +26,8 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+#[cfg(feature = "diagnostics")]
+mod phone_probe;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -251,6 +253,30 @@ impl PadState {
     }
 }
 
+/// Per host slot: which host backend last gave its pad ([`SLOT_SOURCES`]).
+static SLOT_SOURCE: [std::sync::atomic::AtomicU8; PADS] = [const { std::sync::atomic::AtomicU8::new(0) }; PADS];
+const SOURCE_NONE: u8 = 0;
+const SOURCE_XINPUT: u8 = 1;
+const SOURCE_PLAYSTATION: u8 = 2;
+const SOURCE_SDL: u8 = 3;
+
+/// Records what gave slot `slot` its pad now.
+fn note_slot_source(slot: usize, source: u8) {
+    if SLOT_SOURCE[slot].swap(source, Ordering::Relaxed) != source && source != SOURCE_NONE {
+        tracing::debug!(source = slot_source(slot), "host pads: the slot's backend changed");
+    }
+}
+
+/// The host backend of slot `slot`'s pad now (`none`, `xinput`, `playstation`, `sdl`).
+pub(crate) fn slot_source(slot: usize) -> &'static str {
+    match SLOT_SOURCE[slot].load(Ordering::Relaxed) {
+        SOURCE_XINPUT => "xinput",
+        SOURCE_PLAYSTATION => "playstation",
+        SOURCE_SDL => "sdl",
+        _ => "none",
+    }
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -314,6 +340,22 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
+
+#[test]
+fn the_stand_in_pad_presses_nothing_for_the_keyboard_once_the_keys_go_to_the_mapper() {
+    // The title binds its phone to the pad's D-pad Up, and `FALLBACK_BUTTONS`
+    // gives D-pad Up the Up arrow: with step N5 live the arrow must not leak
+    // through the stand-in pad (it used to summon the phone).
+    let up = [KeyState { virtual_key: 0x26, ..Default::default() }];
+    assert!(FALLBACK_BUTTONS.contains(&(0x26, UP)));
+
+    // The pure decision `fallback` takes: N5 on empties the keys the
+    // stand-in pad reads, even for a non-empty input; off leaves them as
+    // they came (so the arrow is still the pad's D-pad Up).
+    assert!(stand_in_keys(&up, true).is_empty());
+    assert_eq!(stand_in_keys(&up, false), &up[..]);
+}
+
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -397,10 +439,21 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
+/// The keys the stand-in pad reads: none once the keys reach the title's
+/// mapper by action (step N5), whatever the controls mode.
+fn stand_in_keys<'a>(keys: &'a [KeyState], pad_keys_off: bool) -> &'a [KeyState] {
+    if pad_keys_off { &[] } else { keys }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
+    // Step N5: once the keys reach the title's mapper by action, the
+    // stand-in pad presses nothing for the keyboard, whatever the controls
+    // mode (the pad's D-pad Up is the title's phone key: the Up arrow used
+    // to summon the phone).
+    let keys = stand_in_keys(keys, crate::keymap::pad_keys_off());
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -526,16 +579,36 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
-            if on {
-                held |= action;
-            }
-        }
+        // The left stick as a d-pad: a source of the layer's own F10 menu
+        // (`stick_as_dpad`), never of the title's pad (which reads only this
+        // poll's pad buttons and axes).
+        held |= stick_as_dpad(pad.left_x, pad.left_y);
     }
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
     (held, pad_buttons, raw_vks)
+}
+
+/// The left stick as the F10 menu's d-pad: past half a way each direction.
+/// The stick is a button source for the menu only (the menu's own navigation,
+/// never the title's D-pad). A stick axis becomes a menu action here and
+/// nowhere else.
+fn stick_as_dpad(left_x: f32, left_y: f32) -> u32 {
+    use crate::settings as menu;
+    let mut actions = 0;
+    if left_y > 0.5 {
+        actions |= menu::UP;
+    }
+    if left_y < -0.5 {
+        actions |= menu::DOWN;
+    }
+    if left_x < -0.5 {
+        actions |= menu::LEFT;
+    }
+    if left_x > 0.5 {
+        actions |= menu::RIGHT;
+    }
+    actions
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
@@ -954,6 +1027,13 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
+        // With the diagnostics build, the phone's own sources (a pad's D-pad
+        // Up, the keyboard's Up arrow, the virtual pad's board) are named
+        // while the title is inside the phone's contexts, so a phone opened
+        // by a stick is told from one opened by a button or a key. It only
+        // reads, and keeps to itself otherwise.
+        #[cfg(feature = "diagnostics")]
+        phone_probe::observe(&pads, &keys);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
@@ -1020,6 +1100,32 @@ impl State {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
+        }
+        // One owner of the look channel (the right stick, the camera, the
+        // radial wheel) per poll. `mnk_pad` reads it to keep its emulated
+        // right stick off a stick the player is holding, and so the wheel
+        // selection and the camera track one device instead of fighting.
+        // While the keyboard's keys are not mapped the pad always has it;
+        // with them mapped it is `arbitrate_look`'s, by what moved this
+        // poll. `motion_pending` must be read before `mnk_pad` consumes the
+        // counts below.
+        {
+            let pad_moved = pads.iter().flatten().any(|p| mouse::pad_stick_moved(p.right_x, p.right_y));
+            // The F10 menu holds the title's pads at rest, so a stick the
+            // player scrolls it with never reaches the title: the owner is
+            // not decided from it either (it would drag the camera and the
+            // weapon wheel along with the menu). `blocked` clears the pads
+            // above, so its owner stands as it was.
+            let owner = if !blocked && crate::settings::menu_is_open() {
+                mouse::LookOwner::Mouse
+            } else if !blocked && !mapped {
+                mouse::LookOwner::Pad
+            } else if !blocked {
+                mouse::arbitrate_look(mouse::look_owner(), mouse::motion_pending(), pad_moved)
+            } else {
+                mouse::look_owner()
+            };
+            mouse::set_look_owner(owner);
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
@@ -1812,6 +1918,7 @@ mod host {
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
+                    note_slot_source(slot, SOURCE_XINPUT);
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1828,10 +1935,12 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
+                note_slot_source(slot, SOURCE_PLAYSTATION);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
+            note_slot_source(slot, SOURCE_NONE);
             None
         }
 
@@ -1878,16 +1987,20 @@ mod host {
         if !focused() {
             return Vec::new();
         }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+        let held = (0x08..=0xFE_u8)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            // SAFETY: plain queries.
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+        held.map(|vk| KeyState {
+            // SAFETY: plain query.
+            scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
+            virtual_key: vk,
+            // shortcut: no characters (code point 0);
+            // the title reads scan codes and virtual keys only.
+            ..Default::default()
+        })
+        .collect()
     }
 
     /// With the native keyboard (`LARP_NATIVE_KBM=1`; otherwise the scan code
