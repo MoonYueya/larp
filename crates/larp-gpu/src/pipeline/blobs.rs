@@ -487,12 +487,8 @@ pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
 }
 
-/// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
-/// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
-/// nothing of it ([`passed_over`]). For a pipeline made at the menu for
-/// its blob alone (`super::make`): at a start after the first, every one.
+/// Run `make` and report whether graphics or mesh creation was passed over
+/// because its exact-key blob already exists ([`pass_over_if_on_disk`]).
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     WARMING.set((warming, false));
     let made = make();
@@ -500,11 +496,19 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
-/// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
-/// another way.
-pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
+/// Check a graphics or mesh blob before creating host objects for warmup.
+/// A real draw still loads the bytes and asks the driver to validate them.
+pub(super) fn pass_over_if_on_disk(name: &str) -> bool {
+    pass_over_in(store(), name)
+}
+
+fn pass_over_in(store: Option<&Store>, name: &str) -> bool {
+    if !WARMING.get().0 || !store.is_some_and(|store| store.on_disk(name)) {
+        return false;
+    }
+    WARMING.set((true, true));
+    PASSED_OVER.fetch_add(1, Relaxed);
+    true
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
@@ -694,10 +698,6 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
-    }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {

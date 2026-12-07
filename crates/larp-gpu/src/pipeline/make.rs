@@ -1633,6 +1633,8 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let preload_started = Instant::now();
+        let mut last_cache_report = preload_started;
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -1660,6 +1662,22 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if waiting > 0 && (hold || AT_PHASES.load(Ordering::Relaxed))
+                && last_cache_report.elapsed() >= Duration::from_secs(30)
+            {
+                last_cache_report = Instant::now();
+                let (shader_hits, shader_misses) = crate::shader_cache::counts();
+                tracing::info!(
+                    elapsed_s = preload_started.elapsed().as_secs(),
+                    waiting,
+                    shader_hits,
+                    shader_misses,
+                    skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                    loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                    created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                    "pipeline cache: startup progress"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
