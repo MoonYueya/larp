@@ -214,7 +214,7 @@ static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+pub(crate) fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -491,6 +491,10 @@ struct Op {
 /// class's idle time has passed, and every mapped chunk of a buffer that ended, mapped to NULL,
 /// its piece going back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    // The depth twins' mappings (`crate::twintiles`) go out with these: a
+    // submission reaches this call, and the twins' mappings stand ahead of
+    // its lists as the buffers' do.
+    crate::twintiles::send(host);
     if !PENDING.load(Ordering::Acquire) {
         return;
     }

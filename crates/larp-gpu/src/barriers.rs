@@ -771,6 +771,15 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
+            // A twin whose memory follows its use (`crate::twintiles`) is
+            // mapped for the entries that take the depth texture into
+            // unordered access or out of it, and stays mapped while the
+            // title's last such entry leaves it there. 20 is the direct
+            // queue's unordered access layout.
+            let uav = |layout: u32| matches!(layout, LAYOUT_UNORDERED_ACCESS | 20);
+            if uav(r.layout[0]) || uav(r.layout[1]) {
+                twin.note_use(uav(r.layout[1]));
+            }
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
