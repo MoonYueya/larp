@@ -381,6 +381,12 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Where `colour` is a reserved texture whose memory follows its use
+    /// (`crate::twintiles`): its mapping, and the tile piece while mapped.
+    /// None for a committed twin, which holds its memory always.
+    pub(crate) tiled: Option<crate::twintiles::TiledTwin>,
+    /// The same for `plane`.
+    pub(crate) plane_tiled: Option<crate::twintiles::TiledTwin>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -393,6 +399,20 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Twin {
+    /// A barrier of the title's names the depth texture: the twins are in
+    /// use, and the barrier's layout after it (`in_uav`: unordered access)
+    /// says whether shaders may still read or write them.
+    pub(crate) fn note_use(&self, in_uav: bool) {
+        if let Some(tiled) = &self.tiled {
+            tiled.used(in_uav);
+        }
+        if let Some(tiled) = &self.plane_tiled {
+            tiled.used(in_uav);
+        }
     }
 }
 
@@ -472,30 +492,10 @@ fn twin_texture(
     d.alignment = 0;
     d.flags = UNORDERED;
     d.format = if stencil { R8_TYPELESS } else { typeless };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`; the out pointer is ours.
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
-    };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
-    }
-    let Some(texture) = texture else {
+    let Some((texture, tiled)) = make_twin_texture(&host, &d, "colour") else {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || format!("depth twin {}x{} f{}", d.width, d.height, d.format));
     crate::host::note_texture("depth twin", &texture);
@@ -540,41 +540,66 @@ fn twin_texture(
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+        make_twin_texture(&host, &d, "plane").map(|(texture, tiled)| {
             crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+            (std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)), tiled)
         })
     } else {
         None
     };
+    let (plane, plane_tiled) = plane.map_or((None, None), |(plane, tiled)| (Some(plane), tiled));
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour,
         through,
         through_rows,
         plane,
+        tiled,
+        plane_tiled,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
+}
+
+/// A twin's texture from the description `d`: reserved where the host's
+/// tiled resources allow it (`crate::twintiles`; no card memory until it is
+/// used), a committed one otherwise. `what` names it in the warnings ("no
+/// {what} twin ..."). None where neither could be made.
+fn make_twin_texture(
+    host: &crate::host::Host,
+    d: &ResourceDesc,
+    what: &'static str,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::twintiles::TiledTwin>)> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if let Some((texture, tiled)) = crate::twintiles::reserve(&host.device, d) {
+        return Some((texture, Some(tiled)));
+    }
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: the description has the host layout, as in `host_texture`; the out pointer is ours.
+    let made = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            std::ptr::from_ref(d).cast(),
+            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, desc = ?d, "no {what} twin for a depth texture");
+    }
+    let texture = texture?;
+    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    Some((texture, None))
 }
 
 /// The typeless format of a format's family (itself if it has none).
