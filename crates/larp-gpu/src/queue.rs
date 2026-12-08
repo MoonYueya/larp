@@ -312,6 +312,25 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // The parts the submission is cut into go on the queue's line, waits
+    // and submissions together under one lock, before anything of it
+    // runs: from here on a wait, a signal or a submission of another
+    // thread on this queue holds behind the whole call's place, as behind
+    // one native `ExecuteCommandLists`. The parts used to be pushed after
+    // the prefix was already sent to the card, a window long enough for a
+    // concurrent signal of the title's to be met before the held parts
+    // had run. The queue is registered in `WAITING` only once the prefix
+    // has run: no other releasing pass can run the parts before it.
+    let parts =
+        if first < lists.len() { Some(crate::list::detach_parts(&lists[first..])) } else { None };
+    let cut = parts.as_ref().map_or(0, |p| p.len());
+    if let Some(parts) = parts {
+        let mut held = lock(&queue(this).held);
+        for (waits, taken, order) in parts {
+            held.extend(waits.into_iter().map(Held::Value));
+            held.push(Held::Run(taken, order, [0; 2]));
+        }
+    }
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -335,25 +354,16 @@ fn submit_cut(this: This, lists: &[This]) {
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
     crate::dlssfg::submitted(lists);
-    if first < lists.len() {
-        let parts = crate::list::detach_parts(&lists[first..]);
+    if cut > 0 {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
                 kind = queue(this).kind,
                 lists = lists.len(),
                 run_at_once = first,
-                parts = parts.len(),
-                waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
+                parts = cut,
                 "queues: a submission is given to its queue part by part (its lists wait for memory values)"
             );
-        }
-        {
-            let mut held = lock(&queue(this).held);
-            for (waits, taken, order) in parts {
-                held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
-            }
         }
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
@@ -383,15 +393,23 @@ fn drain_held(all: bool) {
     drain_held_with(all, emit_pix_op);
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held_with(all: bool, on_pix: impl FnMut(&Queue, PixOp)) {
+    let queues = lock(&WAITING).clone();
+    drain_queues(all, &queues, on_pix);
+}
+
+/// [`drain_held_with`] over an explicit order of queues (`order`, queue
+/// addresses as [`WAITING`] holds them): the forced pass at a present
+/// visits the queues in an order that sends a queue's producer first
+/// ([`release_held_at_present`]).
+fn drain_queues(all: bool, queues: &[usize], mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
         let mut moved = false;
-        for q in queues {
+        for &q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -568,9 +586,13 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// At a present: runs the ready part of every queue first (whether the
+/// submissions run late or not: on one host queue the order of
+/// submissions is the order the card runs them, so a producer that can
+/// go is on the card before a consumer is forced past its wait), then
+/// forces what is still held past its waits (a wait is not kept across
+/// frames), in an order that sends a queue's producer first, all under a
+/// single `RELEASING` guard.
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
@@ -578,14 +600,59 @@ fn release_held_at_present(late: bool) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
+    drain_held(false);
+    // The forced pass used to visit the queues in the order they stand in
+    // `WAITING`: a consumer whose queue it visited first was sent before
+    // the producer behind it, which the card then ran too late (the pose
+    // a frame behind, the intermittent wrong limb). A queue whose head
+    // waits for a fence another queue's held line will signal goes after
+    // that queue; a queue whose head waits for a memory value goes by no
+    // signal here and keeps the queues' own order.
+    let mut order = lock(&WAITING).clone();
+    for _ in 0..order.len() {
+        let mut changed = false;
+        for i in 0..order.len() {
+            for j in i + 1..order.len() {
+                if owed_by(order[i], order[j]) {
+                    order.swap(i, j);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
-    drain_held(true);
+    drain_queues(true, &order, emit_pix_op);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
+}
+
+/// Whether queue `a`'s head is a wait for a fence that queue `b`'s held
+/// line will signal to a value that meets it: `a` runs after `b` (the
+/// signal is `b`'s own, due after what `b` holds before it). Says nothing
+/// when the head waits for a memory value, or `b`'s line is locked.
+fn owed_by(a: usize, b: usize) -> bool {
+    let head = unsafe { &(*(a as *const Queue)).held };
+    let (fence, value) = {
+        let held = lock(head);
+        match held.first() {
+            Some(Held::Wait(fence, value)) if crate::fence::value(fence.as_this()) < *value => {
+                (fence.addr(), *value)
+            }
+            _ => return false,
+        }
+    };
+    let held = unsafe { &(*(b as *const Queue)).held };
+    let Ok(held) = held.try_lock() else {
+        return false;
+    };
+    held.iter().any(|h| match h {
+        Held::Signal(f, v) => f.addr() == fence && *v >= value,
+        _ => false,
+    })
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
