@@ -289,7 +289,25 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    // The whole call is one section: the queue's line lock is held from
+    // the emptiness check to after the prefix is sent, and no releasing
+    // pass runs inside it (`RELEASING`). A wait, a signal or a submission
+    // of another thread on this queue blocks on the line lock meanwhile
+    // and finds the parts pushed ahead of it, as behind one native
+    // `ExecuteCommandLists`; a releasing pass — another queue call's own,
+    // the present's, the memory-value watcher's — cannot run the parts
+    // before the prefix is on the card, which their being pushed before
+    // the prefix is sent would otherwise let (the first value wait of a
+    // part is routinely met already: the value stands in memory, or a
+    // flight in the air will write it, and the queue is registered in
+    // `WAITING` by the wait or submission that comes in between). The
+    // prefix's host sides are claimed before the parts': a list the
+    // submission names on both sides of the cut gives its real commands
+    // to the prefix, which the title runs first (the suffix's occurrence
+    // runs a fresh spare).
+    let _guard = releasing(Releaser::Queue);
+    let mut held_line = lock(&queue(this).held);
+    let first = if held_line.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -312,43 +330,45 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    // The parts the submission is cut into go on the queue's line, waits
-    // and submissions together under one lock, before anything of it
-    // runs: from here on a wait, a signal or a submission of another
-    // thread on this queue holds behind the whole call's place, as behind
-    // one native `ExecuteCommandLists`. The parts used to be pushed after
-    // the prefix was already sent to the card, a window long enough for a
-    // concurrent signal of the title's to be met before the held parts
-    // had run. The queue is registered in `WAITING` only once the prefix
-    // has run: no other releasing pass can run the parts before it.
+    let (prefix_taken, prefix_order) = if first > 0 {
+        // Claimed before the parts' are (the section's note on a list
+        // named on both sides of the cut).
+        let (taken, order) = crate::list::detach(&lists[..first]);
+        (Some(taken), Some(order))
+    } else {
+        (None, None)
+    };
     let parts =
         if first < lists.len() { Some(crate::list::detach_parts(&lists[first..])) } else { None };
     let cut = parts.as_ref().map_or(0, |p| p.len());
+    let waits = parts.as_ref().map_or(0, |p| p.iter().map(|p| p.0.len()).sum::<usize>());
     if let Some(parts) = parts {
-        let mut held = lock(&queue(this).held);
         for (waits, taken, order) in parts {
-            held.extend(waits.into_iter().map(Held::Value));
-            held.push(Held::Run(taken, order, [0; 2]));
+            held_line.extend(waits.into_iter().map(Held::Value));
+            held_line.push(Held::Run(taken, order, [0; 2]));
         }
     }
-    if first > 0 && crate::host::late() {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
-            .collect();
-        host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (one run: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+    if let Some(taken) = prefix_taken {
+        let order = prefix_order.expect("taken and order are made together");
+        if crate::host::late() {
+            // Sent to the card and not waited for: their host sides are
+            // taken from the title's lists (which it may reset before they
+            // have run) and come back, with their tables' slots, when they
+            // are settled.
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        } else {
+            let now: Vec<_> = lists[..first]
+                .iter()
+                .flat_map(|&l| crate::list::host_lists_of(l))
+                .collect();
+            host.execute(&now);
+            // They have run: their descriptor tables' slots are free again, as
+            // on the path without cuts ([`execute`]). This path replaced that
+            // one without the call, so the lists that run at once kept their
+            // slots until the title's reset and the ring ran out as before
+            // (one run: 3,143 of 15,942 tables refused in one frame).
+            crate::list::tables_done(&lists[..first]);
+        }
     }
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
@@ -362,6 +382,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 lists = lists.len(),
                 run_at_once = first,
                 parts = cut,
+                waits,
                 "queues: a submission is given to its queue part by part (its lists wait for memory values)"
             );
         }
@@ -370,6 +391,8 @@ fn submit_cut(this: This, lists: &[This]) {
             waiting.push(this as usize);
         }
     }
+    drop(held_line);
+    drop(_guard);
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
@@ -630,29 +653,42 @@ fn release_held_at_present(late: bool) {
     }
 }
 
-/// Whether queue `a`'s head is a wait for a fence that queue `b`'s held
-/// line will signal to a value that meets it: `a` runs after `b` (the
-/// signal is `b`'s own, due after what `b` holds before it). Says nothing
-/// when the head waits for a memory value, or `b`'s line is locked.
+/// Whether queue `a`'s head is a wait that queue `b`'s held line will
+/// satisfy later than `a` running now: `a` runs after `b`. Two shapes:
+/// `a`'s head is a fence wait `b` will signal to a value that meets it
+/// (the signal is `b`'s own, due after what `b` holds before it), or
+/// `a`'s head is a memory value not met — its writer is then in no
+/// flight and not the CPU ([`value_met`] finds both), so it is behind
+/// some queue's held submissions, and `b` holding any of them may write
+/// it. The lines are taken blocking: the present's sort holds
+/// `RELEASING`, which a releasing pass needs, and a title thread's hold
+/// of a line is brief and takes no other lock, so the wait is short and
+/// ends (a try-lock here once let a push in flight hide the signal, and
+/// the pair kept the queues' own order).
 fn owed_by(a: usize, b: usize) -> bool {
+    enum Owed {
+        Fence(usize, u64),
+        Value,
+    }
     let head = unsafe { &(*(a as *const Queue)).held };
-    let (fence, value) = {
+    let owed = {
         let held = lock(head);
         match held.first() {
             Some(Held::Wait(fence, value)) if crate::fence::value(fence.as_this()) < *value => {
-                (fence.addr(), *value)
+                Owed::Fence(fence.addr(), *value)
             }
+            Some(Held::Value(wait)) if value_met(wait).is_none() => Owed::Value,
             _ => return false,
         }
     };
     let held = unsafe { &(*(b as *const Queue)).held };
-    let Ok(held) = held.try_lock() else {
-        return false;
-    };
-    held.iter().any(|h| match h {
-        Held::Signal(f, v) => f.addr() == fence && *v >= value,
-        _ => false,
-    })
+    let held = lock(held);
+    match owed {
+        Owed::Fence(fence, value) => held
+            .iter()
+            .any(|h| matches!(h, Held::Signal(f, v) if f.addr() == fence && *v >= value)),
+        Owed::Value => held.iter().any(|h| matches!(h, Held::Run(..))),
+    }
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
