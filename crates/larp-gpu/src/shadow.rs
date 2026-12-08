@@ -1939,13 +1939,12 @@ impl Shadow {
             let _ = (address, len, asked, ask);
             return first;
         }
-        // The fed heap: its truth is title memory, not the GPU's. With the
-        // feed's check the list notes the read, for its submission.
+        // The fed heap: its truth is title memory, not the GPU's. The list
+        // notes the read for its submission: the check's lines (diagnostics)
+        // and the late fix, which copies again the bytes title memory
+        // changed after their copy went up.
         if self.fed {
-            #[cfg(feature = "diagnostics")]
-            if crate::heapfeed::check_on() {
-                list.fed_read(address, len, ask);
-            }
+            list.fed_read(address, len, ask);
             return first;
         }
         #[cfg(feature = "diagnostics")]

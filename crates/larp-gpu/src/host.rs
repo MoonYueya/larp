@@ -5124,10 +5124,10 @@ struct Deferred {
     /// their bytes at its submission (`crate::constcheck`).
     #[cfg(feature = "diagnostics")]
     heap_constants: crate::constcheck::Held,
-    /// Diagnostics, with the fed heap's check: the ranges of the fed heap
-    /// the list's binds read, compared at its submission with what went up
+    /// With the fed heap: the ranges of the fed heap the list's binds read,
+    /// compared at its submission with what went up (the check, and the
+    /// late fix that copies again the bytes title memory changed since)
     /// (`crate::heapfeed::Reads`).
-    #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
     /// The list ends at a bottom-of-pipe value write that a queue may wait
     /// for (`crate::list`'s cut at such a write): its submission signals
@@ -5173,7 +5173,6 @@ impl Deferred {
             at_close,
             #[cfg(feature = "diagnostics")]
             heap_constants,
-            #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
         } = self;
@@ -5200,7 +5199,6 @@ impl Deferred {
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
         heap_constants.reuse();
-        #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
     }
@@ -13051,9 +13049,9 @@ impl HostList {
         self.deferred().heap_constants.note(address, size, pipeline);
     }
 
-    /// Diagnostics, with the fed heap's check: a bind reads `len` bytes at
-    /// title address `address` of the fed heap (`crate::heapfeed::Reads`).
-    #[cfg(feature = "diagnostics")]
+    /// With the fed heap: a bind reads `len` bytes at title address
+    /// `address` of the fed heap (`crate::heapfeed::Reads`): the check's
+    /// lines (diagnostics) and the late fix at the submission.
     pub(crate) fn fed_read(&self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         self.deferred().fed_reads.note(address, len, ask);
     }
@@ -13663,10 +13661,10 @@ impl HostList {
             // done now would copy them.
             #[cfg(feature = "diagnostics")]
             deferred.heap_constants.take();
-            // Diagnostics, with the fed heap's check: what the list reads in
-            // the fed heap against what went up, before this submission's
-            // copies are sent.
-            #[cfg(feature = "diagnostics")]
+            // With the fed heap: what the list reads in the fed heap
+            // against what went up (the check's lines in diagnostics), and
+            // the late fix's copies of bytes changed since, before this
+            // submission's copies are sent.
             deferred.fed_reads.check();
             had_work
         };

@@ -225,9 +225,8 @@ struct Feed {
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
-    /// With the check ([`check_on`]): the heap's bytes as the feed queued
-    /// them, from the heap's start.
-    #[cfg(feature = "diagnostics")]
+    /// With the check or the late fix ([`model_on`]): the heap's bytes as
+    /// the feed queued them, from the heap's start.
     model: Option<Vec<u8>>,
     /// With the check: the differing ranges of lists' reads being followed
     /// to the announcements that cover them.
@@ -242,7 +241,6 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
@@ -264,6 +262,187 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// The late fix (`LARP_HEAP_LATE_FIX`, on by default; `0` turns it off):
+/// at a list's submission, the bytes of the ranges it reads that title
+/// memory changed after their copy went up are copied again from title
+/// memory, queued ahead of the list, so the list reads this frame's bytes
+/// and not an earlier copy's. The report of the detached hands and legs
+/// (GitHub larpcity/larp#3218) named exactly this: a pose's palette read a
+/// copy made before the title finished writing it.
+pub(crate) fn late_fix_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_LATE_FIX").is_none_or(|v| v != "0"))
+}
+
+/// Whether the heap's bytes are kept as the feed queued them: the check or
+/// the late fix.
+fn model_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    let on = check_on() || late_fix_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let on = late_fix_on();
+    on
+}
+
+/// Since the start: the copies the late fix queued and their bytes, and the
+/// spans since the one said.
+static FIXED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const FIX_SPANS: usize = 0;
+const FIX_BYTES: usize = 1;
+const FIX_SAID: usize = 2;
+
+/// The compare's bytes for one flip, at most (`LARP_HEAP_LATE_FIX_MB`, MB;
+/// `0` is no limit): a list's ranges past it are left to a later flip and
+/// counted. It bounds what the fix costs a frame; most of the ranges are
+/// the same mesh tables list after list, and the verified list below takes
+/// them once a flip.
+fn fix_budget() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        match std::env::var_os("LARP_HEAP_LATE_FIX_MB").and_then(|v| v.to_string_lossy().parse::<u64>().ok()) {
+            Some(0) => u64::MAX,
+            Some(mb) => mb << 20,
+            None => 8 << 20,
+        }
+    })
+}
+
+/// The flip the compare's spending and its verified ranges are of.
+static FIX_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The compare's bytes this flip.
+static FIX_SPENT: AtomicU64 = AtomicU64::new(0);
+/// The ranges verified this flip: each once, most lists read the same mesh
+/// tables.
+static FIX_VERIFIED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Ranges left out since the start: verified already this flip, and past
+/// the flip's budget.
+static FIX_LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The compare reads title memory 64 KiB at a time: a range that differs
+/// stops being read there, and the whole range is copied again.
+const FIX_CHUNK: usize = 64 << 10;
+
+/// The bytes of `ranges` that title memory changed after their copy went
+/// up ([`late_fix_on`]): read again against the model, the ranges that
+/// differ copied whole from title memory into the feed's queue, so they go
+/// to the card ahead of the list that reads them ([`send`]). Runs on the
+/// recording thread at the list's submission, with `Reads::check`; a flip
+/// verifies each range once and spends at most [`fix_budget`] bytes on it.
+fn late_fix(ranges: &[(u64, u64, Asker)]) {
+    if !late_fix_on() {
+        return;
+    }
+    let epoch = crate::frame::current();
+    let budget = fix_budget();
+    if FIX_EPOCH.load(Ordering::Relaxed) != epoch {
+        if let Ok(mut verified) = FIX_VERIFIED.try_lock() {
+            verified.clear();
+        }
+        FIX_SPENT.store(0, Ordering::Relaxed);
+        FIX_EPOCH.store(epoch, Ordering::Relaxed);
+    }
+    let mut dirty: Vec<(usize, usize)> = Vec::new();
+    let mut now: Vec<u8> = Vec::new();
+    {
+        let feed = feed();
+        let (Some(heap), Some(model)) = (feed.heap.as_ref(), feed.model.as_ref()) else { return };
+        let (hstart, hend) = (heap.start, heap.end);
+        'ranges: for &(address, len, _) in ranges {
+            let (from, to) = ((address as usize).max(hstart), (address.saturating_add(len) as usize).min(hend));
+            if from >= to {
+                continue;
+            }
+            if let Ok(verified) = FIX_VERIFIED.try_lock() {
+                if verified.contains(&(from as u64, (to - from) as u64)) {
+                    FIX_LEFT[0].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            let mut off = 0usize;
+            let mut differs = false;
+            while off < to - from {
+                let n = FIX_CHUNK.min(to - from - off);
+                let spent = FIX_SPENT.fetch_add(n as u64, Ordering::Relaxed);
+                if spent.saturating_add(n as u64) > budget {
+                    FIX_LEFT[1].fetch_add(1, Ordering::Relaxed);
+                    continue 'ranges;
+                }
+                now.clear();
+                now.resize(n, 0);
+                let at = from + off;
+                if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n)
+                    && !crate::host::read_title(at as *const u8, &mut now)
+                {
+                    continue 'ranges;
+                }
+                if now.as_slice() != &model[at - hstart..at - hstart + n] {
+                    differs = true;
+                    break;
+                }
+                off += n;
+            }
+            if let Ok(mut verified) = FIX_VERIFIED.try_lock() {
+                if verified.len() < (1 << 16) {
+                    verified.push((from as u64, (to - from) as u64));
+                }
+            }
+            if differs {
+                dirty.push((from, to));
+            }
+        }
+    }
+    if dirty.is_empty() {
+        return;
+    }
+    // The copies: from title memory as it is now, ahead of the list's send.
+    let mut made: Option<Made> = None;
+    for &(a, b) in &dirty {
+        loop {
+            let mut feed = feed();
+            let Some(heap) = feed.heap.as_ref() else { return };
+            let (hstart, hend) = (heap.start, heap.end);
+            let (a, b) = (a.max(hstart), b.min(hend));
+            if a >= b {
+                break;
+            }
+            // The card's own ranges are the card's: never overwritten.
+            let pieces = outside(a, b, feed.cards_own.as_slice());
+            let mut want: Option<Want> = None;
+            for &(pa, pb) in pieces.inline[..pieces.inline_len].iter().chain(pieces.spilled.iter()) {
+                match feed.queue(hstart, pa, pb, &mut made) {
+                    Ok(()) => {
+                        FIXED[FIX_SPANS].fetch_add(1, Ordering::Relaxed);
+                        FIXED[FIX_BYTES].fetch_add((pb - pa) as u64, Ordering::Relaxed);
+                        if FIXED[FIX_SAID].fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::warn!(
+                                "the fed graphics heap: bytes a list read were written by the title after their copy \
+                                 went up; {} bytes at {pa:#x} copied again before it ran, and so on after this \
+                                 (LARP_HEAP_LATE_FIX=0 turns this off)",
+                                pb - pa
+                            );
+                        }
+                    }
+                    Err(w) => {
+                        want = Some(w);
+                        break;
+                    }
+                }
+            }
+            drop(feed);
+            match want {
+                None => break,
+                Some(w) => match w.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        return;
+                    }
+                },
+            }
+        }
+    }
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -388,9 +567,8 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
-        #[cfg(feature = "diagnostics")]
+        // With the check or the late fix: taken into the model, and from
+        // there into the upload memory (write-combined: not read back).
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
@@ -432,13 +610,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(made);
             return false;
         }
-        #[cfg(feature = "diagnostics")]
-        if check_on() {
+        if model_on() {
             feed.model = Some(vec![0; end - start]);
         }
         if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
+            if feed.model.is_some() {
                 feed.model = None;
             }
             drop(feed);
@@ -978,24 +1154,30 @@ impl Drop for Released {
 /// program whose bind it was.
 #[cfg(feature = "diagnostics")]
 type Asker = (&'static str, Option<Program>);
+/// Outside diagnostics the asker is not kept: the late fix needs the
+/// ranges only.
+#[cfg(not(feature = "diagnostics"))]
+type Asker = ();
 
-/// With the check: the ranges of the fed heap a list's binds read (each
-/// ask of the fed heap's copy, `Shadow::refresh`), each once, compared with
-/// the model at the list's submission ([`Reads::check`]). Left out: asks
-/// that declare no size, asks of what the card writes (unordered views, a
-/// copy's destination), asks spanning a whole copy, and asks of more than
-/// [`reads::WIDEST`] bytes (a view of a pool, a frame heap or the heap
-/// itself that its stage reads a part of by an index: most of it is other
-/// lists' memory, some still being written), each counted. A range asked
-/// for twice in a list is its first asker's.
-#[cfg(feature = "diagnostics")]
+/// The ranges of the fed heap a list's binds read (each ask of the fed
+/// heap's copy, `Shadow::refresh`), each once, compared with the model at
+/// the list's submission ([`Reads::check`]): the check (diagnostics builds,
+/// the lines and the tally) and the late fix ([`late_fix`], every build,
+/// [`late_fix_on`]) both read them. Left out: asks that declare no size,
+/// asks of what the card writes (unordered views, a copy's destination),
+/// asks spanning a whole copy, and asks of more than [`reads::WIDEST`]
+/// bytes (a view of a pool, a frame heap or the heap itself that its stage
+/// reads a part of by an index: most of it is other lists' memory, some
+/// still being written), each counted. A range asked for twice in a list
+/// is its first asker's.
 #[derive(Default)]
 pub(crate) struct Reads {
     /// The first address, the bytes, and who asked.
     ranges: Vec<(u64, u64, Asker)>,
     seen: std::collections::HashSet<(u64, u64)>,
     /// [`FLIPS`] when the first range was noted: the frame the list's
-    /// binds were recorded in.
+    /// binds were recorded in (the check's lines).
+    #[cfg(feature = "diagnostics")]
     recorded: u64,
 }
 
@@ -1006,6 +1188,12 @@ pub(crate) struct Reads {
 /// asks left out for their width.
 #[cfg(feature = "diagnostics")]
 static READS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// The bytes of the widest ask recorded (each build: the late fix records
+/// them too): wider ones (a view of a pool, a frame heap or the heap
+/// itself) are other lists' memory in part.
+const WIDEST: u64 = 1 << 20;
+
+/// [`WIDEST`], for the check's counts.
 #[cfg(feature = "diagnostics")]
 mod reads {
     pub(super) const RANGES: usize = 0;
@@ -1087,7 +1275,6 @@ fn say(a: usize, b: usize, part: &'static str) -> bool {
     true
 }
 
-#[cfg(feature = "diagnostics")]
 impl Reads {
     /// A bind asks for `len` bytes at title address `address` of the fed
     /// heap (cut to the heap's end), by `ask`, for the program this thread
@@ -1095,33 +1282,48 @@ impl Reads {
     pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         use crate::askwhy::Who;
         if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
+            #[cfg(feature = "diagnostics")]
             READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let Some(declared) = ask.declared() else {
-            READS[reads::NO_SIZE].fetch_add(1, Ordering::Relaxed);
-            return;
+        // The bytes the ask may read: what the title's call declares, or,
+        // where no size is kept, the ask's span.
+        let len = match ask.declared() {
+            Some(declared) => len.min(declared),
+            None => len,
         };
-        let len = len.min(declared);
-        if len > reads::WIDEST {
+        if len > WIDEST {
+            #[cfg(feature = "diagnostics")]
             READS[reads::WIDE].fetch_add(1, Ordering::Relaxed);
             return;
         }
         if len != 0 && self.seen.insert((address, len)) {
+            #[cfg(feature = "diagnostics")]
             if self.ranges.is_empty() {
                 self.recorded = FLIPS.load(Ordering::Relaxed);
             }
-            self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
+            #[cfg(feature = "diagnostics")]
+            #[allow(unused)]
+            {
+                self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            self.ranges.push((address, len, ()));
         }
     }
 
-    /// At the list's submission, before the copies queued are sent: each
-    /// range's bytes in title memory against the model, the submission
-    /// as this thread prepares it ([`Submitting`], [`Released`]).
+    /// At the list's submission, before the copies queued are sent: the
+    /// check compares each range's bytes with the model (diagnostics), and
+    /// the late fix copies again the bytes title memory changed since
+    /// ([`late_fix`]).
     pub(crate) fn check(&mut self) {
         if !self.ranges.is_empty() {
-            let (queue, held) = SUBMITTING.get();
-            compare(&self.ranges, Sent { queue, held, number: crate::host::started(), recorded: self.recorded });
+            #[cfg(feature = "diagnostics")]
+            if check_on() {
+                let (queue, held) = SUBMITTING.get();
+                compare(&self.ranges, Sent { queue, held, number: crate::host::started(), recorded: self.recorded });
+            }
+            late_fix(&self.ranges);
         }
         self.ranges.clear();
         self.seen.clear();
@@ -1129,9 +1331,8 @@ impl Reads {
 
     /// At the list's reset.
     pub(crate) fn reuse(&mut self) {
-        use crate::host::Reuse;
-        self.ranges.reuse();
-        self.seen.reuse();
+        self.ranges.clear();
+        self.seen.clear();
     }
 }
 
