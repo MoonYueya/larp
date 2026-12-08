@@ -37,8 +37,10 @@
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -57,14 +59,238 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture_compact(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_texture_info(
+        texture: *mut c_void,
+        heap: *mut *mut c_void,
+        size: *mut u64,
+        pool: *mut u32,
+        compact: *mut u32,
+    ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_release_empty(heaps: *mut c_void) -> u32;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// such heaps. Smaller than the allocator's own 64 MB: the space left in a
+/// heap is a piece of it that cannot be given back until the whole heap is
+/// empty (`larp_d3d12ma_release_empty`), and a title streaming textures in
+/// and out pins the room around each one. Measured on this title, same scene,
+/// 3500-3999 draws a frame: 64 MB held 2.0 GB the card had nothing in and ran
+/// 24.6-25.3 fps; 16 MB held 0.78-1.0 GB at 25.6 fps; 4 MB held 1.37 GB (more
+/// heaps, each with its own room) and fell to 21.9 fps, so 16 MB is the one
+/// kept. A texture larger than this still gets a heap of its own size.
+pub(crate) const BLOCK: u64 = 16 << 20;
+
+/// The time a texture's placement in a heap took on the title's thread (the
+/// allocator's own allocation and the host's placed resource, which may make a
+/// 16 MB heap), and of them the placements that made a heap: the synchronous
+/// kernel work of a streaming burst. For the always-on line of the frame line.
+static PLACE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static HEAPS_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What placements took since the last call: `[calls, ns, most]`, and how many
+/// of them made a heap.
+pub(crate) fn take_slow() -> ([u64; 3], u64) {
+    (PLACE_TIME.take(), HEAPS_GROWN.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Where each placed texture the layer owns lies: the heap of its piece (a
+/// block of a pool, or its own heap), its bytes there, the pool (0-2; 3 an own
+/// heap), and whether that is a compaction pool.
+#[derive(Clone, Copy)]
+struct Placed {
+    heap: u64,
+    bytes: u64,
+    pool: u32,
+    compact: bool,
+}
+
+static PLACED: Mutex<Option<HashMap<usize, Placed>>> = Mutex::new(None);
+
+/// Counts of the compaction, since the last line: `RUN` sweeps that queued
+/// moves, `MOVED` textures moved, `HEAPS` heaps given back, `BYTES` their
+/// bytes (a block each), `SKIPPED` moves given up as busy.
+const RUN: usize = 0;
+const MOVED: usize = 1;
+const HEAPS: usize = 2;
+const BYTES: usize = 3;
+const SKIPPED: usize = 4;
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What the compaction did since the last call.
+pub(crate) fn take_compaction() -> [u64; 5] {
+    COUNTS.each_ref().map(|c| c.swap(0, Relaxed))
+}
+
+/// A move given up in the drain (a slot held, an upload waiting, a texture
+/// gone): counted.
+pub(crate) fn compaction_skipped() {
+    COUNTS[SKIPPED].fetch_add(1, Relaxed);
+}
+
+/// A texture was moved: counted.
+pub(crate) fn moved() {
+    COUNTS[MOVED].fetch_add(1, Relaxed);
+}
+
+/// A texture to move out of its heap at the next drain, with the registry's
+/// keys that hold it.
+pub(crate) struct Move {
+    pub(crate) hosted: Arc<crate::texevents::Hosted>,
+    pub(crate) keys: Vec<u64>,
+    pub(crate) heap: u64,
+    pub(crate) bytes: u64,
+}
+
+static MOVES: Mutex<VecDeque<Move>> = Mutex::new(VecDeque::new());
+
+/// The next move for the drain, if a sweep queued one.
+pub(crate) fn take_move() -> Option<Move> {
+    MOVES.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+/// Whether the compaction is on: `LARP_COMPACT_HEAPS=1` (an A/B switch,
+/// default off; it goes away, or becomes the default, once the measured
+/// criterion is met: the streamed heaps' free space at a loaded scene down
+/// from 477 MB to at most 400 MB with no more than 95 heaps and no new frame
+/// over 50 ms in the five minutes after the load).
+fn compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPACT_HEAPS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("texheap: compaction of nearly empty streamed heaps on (LARP_COMPACT_HEAPS)");
+        }
+        on
+    })
+}
+
+/// The frames with no texture event after which a sweep may run: the title is
+/// in a load, a menu or a pause, not streaming (`crate::texevents`' serial).
+const QUIET_FRAMES: u64 = 90;
+/// The most heaps one sweep takes (each of a few textures): the copy and the
+/// slot remakes are synchronous work of the drain, at the quiet window.
+const SWEEP_HEAPS: usize = 4;
+
+static LAST_SERIAL: AtomicU64 = AtomicU64::new(0);
+static QUIET_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Once a second, when the title has written no texture view for
+/// [`QUIET_FRAMES`] frames and nothing is in flight (no started submission,
+/// no upload waiting, no mip op queued): picks the pool heaps of at most two
+/// textures and at most a quarter used, and queues their textures to be moved
+/// in the next drain (`host::Host::compact_send`). Counts the sweep.
+pub(crate) fn compact_tick() {
+    if !compact_enabled() {
+        return;
+    }
+    if !MOVES.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let serial = crate::texevents::event_serial();
+    let frame = crate::frame::current();
+    if LAST_SERIAL.swap(serial, Relaxed) != serial {
+        QUIET_FRAME.store(frame, Relaxed);
+        return;
+    }
+    if frame < QUIET_FRAME.load(Relaxed).saturating_add(QUIET_FRAMES) {
+        return;
+    }
+    if crate::host::started() != crate::host::finished()
+        || crate::texevents::uploads_waiting() != 0
+        || crate::mips::ops_pending()
+    {
+        return;
+    }
+    // The pools' heaps with their textures (an own heap is never swept).
+    let groups = {
+        let map = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = map.as_ref() else { return };
+        let mut groups: HashMap<u64, Vec<(usize, Placed)>> = HashMap::new();
+        for (raw, placed) in all {
+            if placed.pool < 3 && !placed.compact {
+                groups.entry(placed.heap).or_default().push((*raw, *placed));
+            }
+        }
+        groups
+    };
+    let mut chosen: Vec<(u64, Vec<(usize, Placed)>)> = groups
+        .into_iter()
+        .filter(|(_, list)| {
+            list.len() <= 2 && list.iter().map(|(_, p)| p.bytes).sum::<u64>() <= BLOCK / 4
+        })
+        .collect();
+    // The emptiest first: each freed heap is a whole block.
+    chosen.sort_by_key(|(_, list)| list.iter().map(|(_, p)| p.bytes).sum::<u64>());
+    let mut moves = VecDeque::new();
+    for (heap, list) in chosen.into_iter().take(SWEEP_HEAPS) {
+        let mut heap_moves = Vec::with_capacity(list.len());
+        let mut all = true;
+        for (raw, placed) in list {
+            let Some((hosted, keys)) = crate::texevents::hosted_by_resource(raw) else {
+                all = false;
+                break;
+            };
+            if keys.is_empty() || crate::texevents::hosted_held(&hosted) {
+                all = false;
+                break;
+            }
+            heap_moves.push(Move { hosted, keys, heap, bytes: placed.bytes });
+        }
+        if all {
+            moves.extend(heap_moves);
+        }
+    }
+    if moves.is_empty() {
+        return;
+    }
+    COUNTS[RUN].fetch_add(1, Relaxed);
+    *MOVES.lock().unwrap_or_else(|e| e.into_inner()) = moves;
+    // The heaps the last sweeps emptied (their textures retired since) go
+    // back now, before these moves make more.
+    let released = release_empty();
+    if released != 0 {
+        COUNTS[HEAPS].fetch_add(u64::from(released), Relaxed);
+        COUNTS[BYTES].fetch_add(u64::from(released) * BLOCK, Relaxed);
+    }
+}
+
+/// A placed texture was destroyed (its piece free now): forgotten. The heap
+/// is counted when [`compact_tick`] gives it back.
+pub(crate) fn placed_gone(resource: &ID3D12Resource) {
+    if let Some(all) = PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        all.remove(&(resource.as_raw() as usize));
+    }
+}
+
+/// The heap, bytes, pool and compaction flag of `resource` (from the shim's
+/// private data of the placement); `None` if it has none.
+fn placed_of(resource: &ID3D12Resource, bytes: u64) -> Option<Placed> {
+    let (mut heap, mut size, mut pool, mut compact) = (std::ptr::null_mut(), 0u64, 3u32, 0u32);
+    // SAFETY: a live placed texture; the out pointers are ours.
+    let made = unsafe { larp_d3d12ma_texture_info(resource.as_raw(), &mut heap, &mut size, &mut pool, &mut compact) };
+    if made.is_err() || heap.is_null() {
+        return None;
+    }
+    Some(Placed {
+        heap: heap as usize as u64,
+        bytes: if size != 0 { size } else { bytes },
+        pool,
+        compact: compact != 0,
+    })
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -122,6 +348,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -137,6 +364,10 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    PLACE_TIME.add(began.elapsed().as_nanos() as u64);
+    if made.is_ok() && how & 8 != 0 {
+        HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -160,7 +391,54 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    if let Some(placed) = placed_of(&texture, bytes)
+        && let Some(all) = PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        all.insert(texture.as_raw() as usize, placed);
+    }
+    Some(texture)
+}
+
+/// A host texture of `desc` in `state` placed in a compaction pool's heap
+/// (`larp_d3d12ma_texture_compact`): a texture `crate::texheap`'s compaction
+/// moves out of a nearly empty heap (`compact_tick`), into a block that holds
+/// only moved textures. `None` if the host refuses it or it is larger than a
+/// block.
+pub(crate) fn texture_compact(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let allocator = allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description the caller holds; the out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_texture_compact(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::made::at("texture moved to a compact heap", bytes);
+    // SAFETY: a reference the call gave us.
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    if let Some(placed) = placed_of(&texture, bytes)
+        && let Some(all) = PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        all.insert(texture.as_raw() as usize, placed);
+    }
+    Some(texture)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

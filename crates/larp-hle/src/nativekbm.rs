@@ -290,7 +290,270 @@ pub(crate) fn keyboard_attached() -> bool {
 static MOTION_X: AtomicI32 = AtomicI32::new(0);
 static MOTION_Y: AtomicI32 = AtomicI32::new(0);
 
-/// `gameinput::mouse` hands every raw relative motion here.
+// ---------------------------------------------------------------------------
+// Physical keys, from the window's own input (Raw Input / WM_KEY*), against
+// the title's key table.
+// ---------------------------------------------------------------------------
+//
+// The title's console UI writes keys of its own into its keyboard device's
+// table: with the pad in use it turns Start into Escape and the left stick
+// into the arrow keys (the help/frontend code wants keyboard navigation).
+// Our device update reads that table and forwards every change to the
+// mapper, so a stick up became `KEY_UP` — the keyboard binding of
+// `INPUT_PHONE` — and opened the phone. A key the player pressed comes
+// through the window's input (Raw Input `WM_INPUT` or `WM_KEY*`) and is seen
+// here before the title's own WndProc; a key the title made itself is not,
+// and must not reach the mapper.
+
+/// Keys the window's input says are down now, and when each was last down.
+static RAW_DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// Keys the window's `WM_KEY*` messages reported as down. A posted message
+/// never reaches `GetAsyncKeyState`, so with `LARP_POSTED_KEYS=1` the HLE
+/// keyboard's held keys also come from here (`modules::gameinput`).
+static WINDOW_DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+static RAW_SEEN_US: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// When the low-level hook last saw each key from real hardware.
+static LL_SEEN_US: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// When Raw Input last reported each key (not injected).
+static RAW_INPUT_US: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// When the low-level hook saw each key come from an injection
+/// (`SendInput`/`keybd_event`, `LLKHF_INJECTED`): such a key is the title's
+/// or another program's, never the player's.
+static INJECTED_US: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Whether the window's input has been seen at all: until it has, every key
+/// is forwarded (no filter can tell).
+static RAW_LIVE: AtomicBool = AtomicBool::new(false);
+/// The low-level keyboard hook is in (`SetWindowsHookExW(WH_KEYBOARD_LL)`).
+static LL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Keys the title made itself and were not forwarded.
+static SYNTHETIC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// `WM_KEY*` messages with no scan code (a `PostMessage`, not a key).
+static POSTED_REJECTED: AtomicU64 = AtomicU64::new(0);
+/// Injected keys the low-level hook named.
+static INJECTED_REJECTED: AtomicU64 = AtomicU64::new(0);
+/// Keys whose press reached the mapper (so a release can follow it).
+static FORWARDED_KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// How long a key stays "the player's" after its last down event (Raw Input
+/// and the table change are on different threads; the window's message is
+/// handled first, but a slow thread must not lose a real key).
+const RAW_HOLD_US: u64 = 250_000;
+
+/// The window's input is live (any raw input or key message): from now on a
+/// key the window never saw is the title's own.
+pub(crate) fn note_raw_seen() {
+    RAW_LIVE.store(true, Ordering::Relaxed);
+}
+
+/// The window's input saw `vk` go down (`down`) or up.
+pub(crate) fn note_raw_key(vk: u32, down: bool) {
+    let vk = (vk & 0xff) as usize;
+    if vk == 0 || vk == 0xff {
+        return;
+    }
+    RAW_LIVE.store(true, Ordering::Relaxed);
+    if down {
+        RAW_DOWN[vk].store(true, Ordering::Relaxed);
+        RAW_SEEN_US[vk].store(now_us().max(1), Ordering::Relaxed);
+    } else {
+        RAW_DOWN[vk].store(false, Ordering::Relaxed);
+    }
+}
+
+/// Whether `vk` was pressed by the player: `None` until the window's input
+/// has been seen (then it must be forwarded).
+pub(crate) fn key_is_physical(vk: u32) -> Option<bool> {
+    if !RAW_LIVE.load(Ordering::Relaxed) || vk > 0xff {
+        return None;
+    }
+    let vk = vk as usize;
+    let seen = RAW_SEEN_US[vk].load(Ordering::Relaxed);
+    Some(RAW_DOWN[vk].load(Ordering::Relaxed) || (seen != 0 && now_us().saturating_sub(seen) <= RAW_HOLD_US))
+}
+
+/// Whether the low-level hook saw `vk` come from an injection just now (the
+/// title's UI, another program's `SendInput`): not the player's key.
+pub(crate) fn key_was_injected(vk: u32) -> bool {
+    if vk > 0xff {
+        return false;
+    }
+    let at = INJECTED_US[vk as usize].load(Ordering::Relaxed);
+    at != 0 && now_us().saturating_sub(at) <= 100_000
+}
+
+/// Whether a `WM_KEY*` message looks posted rather than a key: no scan code
+/// (`lParam` 0/1 or bits 16-23 zero). A real key's message carries the
+/// keyboard's scan code there.
+fn key_message_is_posted(lparam: isize) -> bool {
+    lparam == 0 || lparam == 1 || ((lparam as usize >> 16) & 0xff) == 0
+}
+
+/// `LARP_POSTED_KEYS=1`: trust the scan code of a `WM_KEY*` message even when
+/// the low-level hook and Raw Input did not see the key. Development only: the
+/// hands-off measurement harness (`run-measure.ps1`) gets the game past its
+/// screens by posting Enter to the game's own window, and a `PostMessage`
+/// never reaches the hook. Read once; unset for normal play.
+fn posted_keys_trusted() -> bool {
+    static TRUST: OnceLock<bool> = OnceLock::new();
+    *TRUST.get_or_init(|| matches!(std::env::var("LARP_POSTED_KEYS").as_deref(), Ok("1")))
+}
+
+/// `LARP_POSTED_KEYS=1`: whether a key the window's `WM_KEY*` messages
+/// reported is down now. The HLE keyboard's source is `GetAsyncKeyState`,
+/// which a `PostMessage` never changes, so the measurement harness's posted
+/// Enter has to be added from here (`modules::gameinput`).
+pub(crate) fn posted_key_down(vk: u32) -> bool {
+    vk <= 0xff && posted_keys_trusted() && WINDOW_DOWN[vk as usize].load(Ordering::Relaxed)
+}
+
+/// Whether a `WM_KEY*` message is a real key's: it carries the scan code and
+/// the low-level hook or Raw Input saw the same key from hardware just now.
+/// A `PostMessage` from the title's UI has neither a scan code nor a hardware
+/// report, even when it fills a plausible `lParam`.
+fn key_message_is_hardware(vk: u32, lparam: isize) -> bool {
+    key_message_is_hardware_with(
+        posted_keys_trusted(),
+        LL_ACTIVE.load(Ordering::Relaxed),
+        vk,
+        lparam,
+    )
+}
+
+/// The decision itself, with the development switch and the hook's state given
+/// (what the unit test drives).
+fn key_message_is_hardware_with(
+    trust_posted: bool,
+    hook_active: bool,
+    vk: u32,
+    lparam: isize,
+) -> bool {
+    if key_message_is_posted(lparam) {
+        return false;
+    }
+    if trust_posted {
+        // Development switch: the message carries the scan code, and the
+        // harness's `PostMessage` never reaches the hook.
+        return true;
+    }
+    if !hook_active {
+        // No hook to ask: the scan code is the best there is.
+        return true;
+    }
+    let recent = |at: &AtomicU64| {
+        let t = at.load(Ordering::Relaxed);
+        t != 0 && now_us().saturating_sub(t) <= 200_000
+    };
+    let vk = (vk & 0xff) as usize;
+    recent(&LL_SEEN_US[vk]) || recent(&RAW_INPUT_US[vk])
+}
+
+/// A key the window's message reported: marked physical only when the message
+/// is a real key's and the low-level hook did not name it injected. `true`
+/// when it was the player's (a real key or its release).
+pub(crate) fn note_window_key(vk: u32, down: bool, lparam: isize) -> bool {
+    if !key_message_is_hardware(vk, lparam) {
+        let seen = POSTED_REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 8 {
+            tracing::info!(
+                key = %param_label(vk),
+                lparam = format_args!("{lparam:#x}"),
+                "native kbm: a WM_KEY message with no hardware behind it (posted by the title's UI, not a key): not the player's"
+            );
+        }
+        return false;
+    }
+    if key_was_injected(vk) {
+        INJECTED_REJECTED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let vk8 = (vk & 0xff) as usize;
+    if vk8 != 0 && vk8 != 0xff {
+        WINDOW_DOWN[vk8].store(down, Ordering::Relaxed);
+    }
+    note_raw_key(vk, down);
+    true
+}
+
+/// Raw Input saw `vk` from hardware: a `WM_KEY*` message for it may follow.
+pub(crate) fn note_raw_input_key(vk: u32, down: bool) {
+    if vk <= 0xff {
+        RAW_INPUT_US[vk as usize].store(now_us().max(1), Ordering::Relaxed);
+    }
+    note_raw_key(vk, down);
+}
+
+/// The low-level keyboard hook: hardware keys are the player's; injected
+/// ones (`LLKHF_INJECTED`, the title's or another program's `SendInput`) are
+/// only marked so the window's raw report of them is refused too.
+#[cfg(windows)]
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+    if code >= 0 && lparam != 0 {
+        // SAFETY: `code >= 0` promises the hook structure at `lparam`.
+        let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let injected = key.flags & 0x10 != 0 || key.flags & 0x02 != 0;
+        let down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+        let vk = key.vkCode & 0xff;
+        if injected {
+            INJECTED_US[vk as usize].store(now_us().max(1), Ordering::Relaxed);
+            INJECTED_REJECTED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            LL_SEEN_US[vk as usize].store(now_us().max(1), Ordering::Relaxed);
+            note_raw_key(vk, down);
+        }
+    }
+    // SAFETY: the next hook in the chain; a null hook is the system's own.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Installs the low-level keyboard hook once, on the window's thread (which
+/// has the message loop the hook calls back on). Called when the mouse's raw
+/// input is registered.
+#[cfg(windows)]
+pub(crate) fn install_key_hook() {
+    use std::sync::Once;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_KEYBOARD_LL};
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: null asks for the process's module; a plain Win32 call.
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        // SAFETY: our callback lives for the process; thread 0 = every thread
+        // of this desktop, called back on this thread's message loop.
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) };
+        if hook.is_null() {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "native kbm: the low-level keyboard hook was not installed: an injected key can pass for the keyboard's"
+            );
+        } else {
+            LL_ACTIVE.store(true, Ordering::Release);
+            tracing::info!(
+                "native kbm: low-level keyboard hook in: injected keys (SendInput/keybd_event) are not the player's"
+            );
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn install_key_hook() {}
+
+/// Whether a key-table change is forwarded to the mapper: a press the
+/// window's input never saw is the title's own key (its UI turns the pad into
+/// keys: Start -> Escape, the stick -> the arrows, the cutscene's skip keys),
+/// and a release is forwarded only when the press was (so the mapper never
+/// gets a lone key-up). The phone's `KEY_UP` from the left stick is one of
+/// them.
+fn forward_key_decision(pressed: bool, physical: Option<bool>, was_forwarded: bool) -> bool {
+    if pressed { physical != Some(false) } else { was_forwarded }
+}
+
+fn forward_key(key: usize, pressed: bool, forwarded: &[AtomicBool; 256]) -> bool {
+    forward_key_decision(pressed, key_is_physical(key as u32), forwarded[key].load(Ordering::Relaxed))
+}
+
+/// `gameinput::mouse` hands every raw mouse motion here.
 pub(crate) fn add_motion(dx: i32, dy: i32) {
     if *MOUSE_ON {
         MOTION_X.fetch_add(dx, Ordering::Relaxed);
@@ -400,6 +663,10 @@ static RELEASE: AtomicU8 = AtomicU8::new(RELEASE_NONE);
 pub(crate) fn focus_lost() {
     if *NATIVE_ON {
         let _ = RELEASE.compare_exchange(RELEASE_NONE, RELEASE_FOCUS, Ordering::AcqRel, Ordering::Acquire);
+        // A key held while the window goes away never sends its up message:
+        // forget every physical key, or a later title-made key of the same
+        // VK would pass for the player's.
+        clear_physical();
     }
 }
 
@@ -410,6 +677,7 @@ pub(crate) fn exiting() {
         return;
     }
     RELEASE.store(RELEASE_EXIT, Ordering::Release);
+    clear_physical();
     let held = keys_of(std::array::from_fn(|i| HELD[i].load(Ordering::Relaxed)));
     tracing::info!(
         keys_held = held.len(),
@@ -417,6 +685,19 @@ pub(crate) fn exiting() {
         buttons_held = MOUSE_SENT.lock().unwrap_or_else(|e| e.into_inner()).buttons.count_ones(),
         "native kbm: exit: the release of every key and button held is asked of the device's next update"
     );
+}
+
+/// Forget every physical key and every forwarded press (focus loss / exit).
+fn clear_physical() {
+    for down in &RAW_DOWN {
+        down.store(false, Ordering::Relaxed);
+    }
+    for down in &WINDOW_DOWN {
+        down.store(false, Ordering::Relaxed);
+    }
+    for forwarded in &FORWARDED_KEYS {
+        forwarded.store(false, Ordering::Relaxed);
+    }
 }
 
 /// In the device's update: the release asked for, if any.
@@ -1286,8 +1567,22 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
             )
         };
         if a != b {
-            // SAFETY: the title's sender with its device.
-            unsafe { key_event(device, key as u32, u32::from(now != 0)) };
+            let pressed = now != 0;
+            if forward_key(key, pressed, &FORWARDED_KEYS) {
+                // SAFETY: the title's sender with its device.
+                unsafe { key_event(device, key as u32, u32::from(pressed)) };
+                FORWARDED_KEYS[key].store(pressed, Ordering::Relaxed);
+            } else {
+                FORWARDED_KEYS[key].store(false, Ordering::Relaxed);
+                let seen = SYNTHETIC_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if seen <= 8 {
+                    tracing::info!(
+                        key = %param_label(key as u32),
+                        frame = larp_gpu::frame::current(),
+                        "native kbm: a key the title made itself (its UI turns the pad into keys; the window's input never saw it): not forwarded to the mapper"
+                    );
+                }
+            }
         }
     }
     // The mouse.
@@ -1477,6 +1772,12 @@ fn summary(base: usize) {
         dropped = COUNTS.dropped.swap(0, Ordering::Relaxed),
         pad_events = COUNTS.pad.swap(0, Ordering::Relaxed),
         both_paths = COUNTS.dual.swap(0, Ordering::Relaxed),
+        synthetic_keys_ignored = SYNTHETIC_SKIPPED.swap(0, Ordering::Relaxed),
+        pad_echo_ignored = crate::lastinput::take_pad_echoes(),
+        raw_keys_posted_rejected = POSTED_REJECTED.swap(0, Ordering::Relaxed),
+        raw_keys_injected_rejected = INJECTED_REJECTED.swap(0, Ordering::Relaxed),
+        ll_key_hook = if LL_ACTIVE.load(Ordering::Relaxed) { "on" } else { "off" },
+        raw_keys = if RAW_LIVE.load(Ordering::Relaxed) { "seen" } else { "none" },
         keys_seen = %names(&keys),
         keys_also_virtual_pad = %names(&also_pad),
         keys_down_now = %down.join(","),
@@ -1588,7 +1889,41 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::raw_residual;
+    use super::{
+        forward_key_decision, key_message_is_hardware_with, key_message_is_posted, raw_residual,
+    };
+
+    /// A key message without a scan code is a `PostMessage`, not a key: the
+    /// title's UI writes its own keys that way (the stick as the arrows, Start
+    /// as Escape). A real key's message carries the scan code.
+    #[test]
+    fn a_key_message_without_a_scan_code_is_posted() {
+        assert!(key_message_is_posted(0));
+        assert!(key_message_is_posted(1));
+        assert!(key_message_is_posted(2));
+        assert!(key_message_is_posted(0x4000_0000)); // auto-repeat bit, no scan
+        assert!(!key_message_is_posted(0x0048_0001)); // Up arrow: scan 0x48
+        assert!(!key_message_is_posted(0x4001_0001)); // auto-repeat, scan 0x01
+        assert!(!key_message_is_posted(0x001E_0001)); // W: scan 0x1E
+    }
+
+    /// A key the window's input never saw is the title's own (its UI turns
+    /// the pad into keys: Start -> Escape, the stick -> KEY_UP, the cutscene
+    /// keys) and is not forwarded. Real keys are; a release follows a
+    /// forwarded press.
+    #[test]
+    fn a_key_the_window_never_saw_is_not_forwarded() {
+        // The player's own keys (including the real Up arrow): forwarded.
+        assert!(forward_key_decision(true, Some(true), false));
+        // The title made it from the pad (Start -> Escape, the stick ->
+        // KEY_UP, the cutscene keys): not the player's input.
+        assert!(!forward_key_decision(true, Some(false), false));
+        // No window input seen yet: forward (the filter cannot tell).
+        assert!(forward_key_decision(true, None, false));
+        // Releases only follow a forwarded press.
+        assert!(forward_key_decision(false, Some(false), true));
+        assert!(!forward_key_decision(false, Some(false), false));
+    }
 
     /// The raw counts balance across windows: what comes in is sent, thrown
     /// away by a release, or still waiting (carried to the next window).
@@ -1602,5 +1937,26 @@ mod tests {
         assert_eq!(raw_residual(10, 4, 6, 0, 0), 0);
         // A count that went nowhere shows.
         assert_eq!(raw_residual(5, 3, 0, 0, 0), 2);
+    }
+
+    /// `LARP_POSTED_KEYS=1` (development): a `WM_KEY*` message that carries the
+    /// scan code is a real key even when the low-level hook never saw it (the
+    /// measurement harness posts Enter to the game's window). Without the
+    /// switch the hook's report is still required, and a message without a scan
+    /// code is refused either way.
+    #[test]
+    fn a_posted_key_is_trusted_only_with_the_development_switch() {
+        // Enter (scan 0x1C), posted as a real key's lParam: trusted with the
+        // switch, whether or not the hook is on.
+        assert!(key_message_is_hardware_with(true, true, 0x0D, 0x001C_0001));
+        assert!(key_message_is_hardware_with(true, false, 0x0D, 0x001C_0001));
+        // No scan code: never a key, switch or not.
+        assert!(!key_message_is_hardware_with(true, true, 0x0D, 0x0001));
+        assert!(!key_message_is_hardware_with(false, true, 0x0D, 0x0001));
+        // Switch off, hook on, nothing seen from hardware: refused as before
+        // (the reported `raw_keys_posted_rejected`).
+        assert!(!key_message_is_hardware_with(false, true, 0x0D, 0x001C_0001));
+        // Switch off, no hook: unchanged (the scan code is all there is).
+        assert!(key_message_is_hardware_with(false, false, 0x0D, 0x001C_0001));
     }
 }

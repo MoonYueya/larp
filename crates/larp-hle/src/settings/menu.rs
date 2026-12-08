@@ -95,10 +95,34 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
-const TAB_UNTESTED: usize = 2;
+const TAB_MFG: usize = 2;
+const TAB_UNTESTED: usize = 3;
+
+/// The pages the classic panel offers now: the MFG tab only while the external
+/// unlocker is loaded.
+fn visible_pages() -> Vec<usize> {
+    let mut pages = vec![TAB_PICTURE, TAB_CONTROLS];
+    if mfg_page_shown() {
+        pages.push(TAB_MFG);
+    }
+    pages.push(TAB_UNTESTED);
+    pages
+}
+
+/// The page one step left or right of `page`, skipping a hidden MFG tab.
+fn page_step(page: usize, forward: bool) -> usize {
+    let pages = visible_pages();
+    let at = pages.iter().position(|&p| p == page).unwrap_or(0);
+    let next = if forward {
+        (at + 1) % pages.len()
+    } else {
+        (at + pages.len() - 1) % pages.len()
+    };
+    pages[next]
+}
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -425,18 +449,22 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note =
+                    Some(larp_core::i18n::text("menu.controls.note.rebind_cancelled").to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note = Some(larp_core::i18n::format(
+                            "menu.controls.note.cleared",
+                            &[&bind_label(&meta), &file],
                         ));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(larp_core::i18n::format(
+                            "menu.controls.note.cleared_failed",
+                            &[&bind_label(&meta), &e],
+                        ));
                     }
                 }
             } else {
@@ -448,16 +476,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note = Some(larp_core::i18n::format(
+                            "menu.controls.note.bound",
+                            &[&bind_label(&meta), &name, &file],
                         ));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
+                        s.menu.note = Some(larp_core::i18n::format(
+                            "menu.controls.note.bound_unsaved",
+                            &[&bind_label(&meta), &e],
                         ));
                     }
                 }
@@ -577,6 +605,10 @@ fn act_on(s: &mut State, act: u32) {
         act_on_controls(s, act);
         return;
     }
+    if page == TAB_MFG {
+        act_on_mfg(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -612,9 +644,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = page_step(page, false);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = page_step(page, true);
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -665,34 +697,27 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
-            .label()
-            .to_owned(),
+        ControlRow::Profile => profile_label(
+            mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)],
+        )
+        .to_owned(),
         ControlRow::Enabled
         | ControlRow::InvertY
-        | ControlRow::WheelInvert => {
-            if idx == 0 {
-                "off".to_owned()
-            } else {
-                "on".to_owned()
-            }
-        }
+        | ControlRow::WheelInvert => on_off_text(idx != 0).to_owned(),
         ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
             "menu.choice.off"
         } else {
             "menu.choice.on"
         })
         .to_owned(),
-        ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
-        },
+        ControlRow::VehicleAutoCenter => auto_center_value(idx).to_owned(),
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
-        ControlRow::ResetDefaults => match idx {
-            1 => "Classic PC".to_owned(),
-            _ => "cancel".to_owned(),
-        },
+        ControlRow::ResetDefaults => larp_core::i18n::text(if idx == 1 {
+            "menu.controls.value.classic_pc"
+        } else {
+            "menu.controls.value.cancel"
+        })
+        .to_owned(),
         ControlRow::Bind(_) => String::new(),
     }
 }
@@ -705,54 +730,55 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 return;
             }
             mouse::set_profile(p).map(|path| {
-                format!(
-                    "Controls profile -> {} ({}){}",
-                    p.label(),
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    if p == mouse::Profile::Custom {
-                        ": bindings kept."
-                    } else {
-                        ": all bindings replaced."
-                    }
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                let suffix = larp_core::i18n::text(if p == mouse::Profile::Custom {
+                    "menu.controls.note.profile_kept"
+                } else {
+                    "menu.controls.note.profile_replaced"
+                });
+                larp_core::i18n::format(
+                    "menu.controls.note.profile",
+                    &[&profile_label(p), &file, &suffix],
                 )
             })
         }
         ControlRow::Enabled => {
             let on = idx != 0;
             mouse::set_live_enabled(on).map(|p| {
-                format!(
-                    "Mouse & keyboard -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "menu.controls.note.enabled",
+                    &[&on_off_text(on), &file],
                 )
             })
         }
         ControlRow::Sensitivity => {
             let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
             mouse::set_sensitivity(sens).map(|p| {
-                format!(
-                    "Mouse sensitivity -> {sens:.2} ({})",
-                    p.file_name().unwrap_or_default().to_string_lossy()
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "menu.controls.note.sensitivity",
+                    &[&format!("{sens:.2}"), &file],
                 )
             })
         }
         ControlRow::InvertY => {
             let on = idx != 0;
             mouse::set_invert_y(on).map(|p| {
-                format!(
-                    "Invert mouse Y -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "menu.controls.note.invert_y",
+                    &[&on_off_text(on), &file],
                 )
             })
         }
         ControlRow::WheelInvert => {
             let on = idx != 0;
             mouse::set_wheel_invert(on).map(|p| {
-                format!(
-                    "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "menu.controls.note.wheel_invert",
+                    &[&on_off_text(on), &file],
                 )
             })
         }
@@ -763,10 +789,10 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 _ => mouse::AutoCenterMode::On,
             };
             mouse::set_vehicle_auto_center_mode(mode).map(|p| {
-                format!(
-                    "Vehicle auto-center -> {} ({})",
-                    mode.as_str(),
-                    p.file_name().unwrap_or_default().to_string_lossy()
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(
+                    "menu.controls.note.auto_center",
+                    &[&auto_center_short(mode), &file],
                 )
             })
         }
@@ -783,10 +809,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
-                format!(
-                    "Reset all controls to Classic PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format("menu.controls.note.reset", &[&file])
             }),
             _ => return,
         },
@@ -798,8 +822,9 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             s.menu.note = Some(msg);
         }
         Err(e) => {
-            s.menu.note = Some(format!(
-                "Applied live, but failed to save controls.ini ({e})."
+            s.menu.note = Some(larp_core::i18n::format(
+                "menu.controls.note.save_failed",
+                &[&e],
             ));
         }
     }
@@ -837,15 +862,14 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = page_step(TAB_CONTROLS, false);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
+        s.menu.page = page_step(TAB_CONTROLS, true);
     } else if act & CONFIRM != 0 {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
-                s.menu.note = Some(
-                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
-                );
+                s.menu.note =
+                    Some(larp_core::i18n::text("menu.controls.note.fixed_pad").to_owned());
             }
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
@@ -853,9 +877,8 @@ fn act_on_controls(s: &mut State, act: u32) {
                     control_idx,
                     wait_release: true,
                 });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
+                s.menu.note =
+                    Some(larp_core::i18n::text("menu.controls.note.press_key").to_owned());
             }
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
@@ -999,21 +1022,28 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+fn page_name(page: usize) -> &'static str {
+    match page {
+        TAB_PICTURE => larp_core::i18n::text("menu.page.picture"),
+        TAB_CONTROLS => larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        TAB_MFG => larp_core::i18n::lookup("menu.page.mfg").unwrap_or("MFG"),
+        _ => larp_core::i18n::text("menu.page.untested"),
+    }
+}
+
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
-        larp_core::i18n::text("menu.page.untested"),
-    ];
+    let pages = visible_pages();
+    let page_names: Vec<&str> = pages.iter().map(|&p| page_name(p)).collect();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
         .sum();
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
     for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
+        let selected = pages[i] == page;
+        let tone = if selected { Tone::Value } else { Tone::Dim };
+        let text = if selected {
             format!("[{name}]")
         } else {
             format!(" {name} ")
@@ -1025,56 +1055,802 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
+/// The localized label / about of a rebind row; the table's English is the fallback.
+fn bind_label(m: &mouse::ControlMeta) -> &'static str {
+    let key = format!("menu.controls.bind.{}.label", m.key);
+    larp_core::i18n::lookup(&key).unwrap_or(m.label)
+}
+
+fn bind_about(m: &mouse::ControlMeta) -> &'static str {
+    let key = format!("menu.controls.bind.{}.about", m.key);
+    larp_core::i18n::lookup(&key).unwrap_or(m.about)
+}
+
+/// The display name of a controls profile (`Classic PC (default)` and the like).
+fn profile_label(p: mouse::Profile) -> &'static str {
+    let key = format!("menu.controls.profile.{}", p.as_str());
+    larp_core::i18n::lookup(&key).unwrap_or(p.label())
+}
+
+fn on_off_text(on: bool) -> &'static str {
+    larp_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" })
+}
+
+/// A vehicle auto-center choice, the long form used in the row's value.
+fn auto_center_value(idx: usize) -> &'static str {
+    match idx {
+        0 => larp_core::i18n::text("menu.choice.off"),
+        1 => larp_core::i18n::text("menu.controls.value.auto_1_5s"),
+        _ => larp_core::i18n::text("menu.choice.on"),
+    }
+}
+
+/// A vehicle auto-center mode, the short form used in status notes.
+fn auto_center_short(mode: mouse::AutoCenterMode) -> &'static str {
+    match mode {
+        mouse::AutoCenterMode::Auto => larp_core::i18n::text("menu.choice.auto"),
+        mouse::AutoCenterMode::On => larp_core::i18n::text("menu.choice.on"),
+        mouse::AutoCenterMode::Off => larp_core::i18n::text("menu.choice.off"),
+    }
+}
+
+/// The right-hand status column, by its stable English tag.
+fn tag_text(tag: &'static str) -> &'static str {
+    let key = match tag {
+        "preset" => "menu.controls.tag.preset",
+        "env" => "menu.controls.tag.env",
+        "restart" => "menu.controls.tag.restart",
+        "rebind" => "menu.controls.tag.rebind",
+        "action" => "menu.controls.tag.action",
+        "listening" => "menu.controls.tag.listening",
+        _ => "menu.controls.tag.now",
+    };
+    larp_core::i18n::text(key)
+}
+
+// ------------------------------------------------------- MFG Unlocker's JSON
+
+/// The loaded external MFG Unlocker's control file, beside the game's exe.
+///
+/// The unlocker reads this file at its start and then watches it: its patch
+/// worker wakes every 100 ms, compares `ftLastWriteTime`, re-reads the file
+/// and calls `ConfigureXemfg` (`patcher.cpp`: "watching the control file" /
+/// "Live control requested"). So a change made here reaches the unlocker
+/// immediately, not at the next start.
+///
+/// Field timing, from `patcher.cpp`/`xess/d3d12_host.cpp`:
+/// - `xemfgDynamic`/`xemfgTargetFps`/`xemfgAllow1x`: the source says "Applies
+///   live" (`ControlConfig`); `ConfigureXemfg` calls `SetDynamic` at once.
+/// - `followGame`/`mode`/`multiplier`: `StoreControl` bumps the control
+///   revision and `ReapplyPendingControl` submits the new DLSS-G options to a
+///   running feature; the unlocker's UI restarts frame generation once for
+///   this. Restart only if that feature cannot be re-created (the unlocker
+///   then raises its own `restartRequired`).
+/// - `xemfgStandalone`/`xemfgFrames`: the XeMFG host is reconfigured live; a
+///   game that ignores the unlocker's window nudge takes the new switch at its
+///   next swap chain (restart), as the unlocker's own notes say.
+/// - `vsyncMode`: D3D12 applies the Present interval live, but Vulkan fixes
+///   the present mode at swap-chain creation (`overlay_vulkan.cpp`), so a
+///   restart is the safe mark.
+/// - `reflexFrameLimitFps`: the Reflex control applies it live once the game
+///   accepts the update.
+const MFG_CONFIG_FILE: &str = "RTXMFG-Universal.json";
+/// The unlocker's own override for where that file is (`build_variant.h`).
+const MFG_CONFIG_ENV: &str = "RTX_MFG_CONFIG_PATH";
+
+/// The frame-count choices offered here (the unlocker accepts 2x-6x).
+const MFG_FRAME_CHOICES: [u32; 5] = [2, 3, 4, 5, 6];
+/// The DLSS-G multiplier choices offered for fixed mode.
+const MFG_MULTIPLIER_CHOICES: [u32; 5] = [2, 3, 4, 5, 6];
+/// The numeric steps of the two FPS rows (0 means unlimited/off).
+const MFG_FPS_STEPS: &[u32] =
+    &[0, 30, 40, 48, 60, 72, 90, 120, 144, 165, 180, 240, 360, 480, 600, 1000];
+/// V-Sync: Game and Off; On (2) is an older saved value the unlocker treats as Game.
+const MFG_VSYNC_CHOICES: [u32; 2] = [0, 1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MfgMode {
+    Follow,
+    Dynamic,
+    Fixed,
+}
+
+/// The unlocker's settings as its JSON has them (defaults are its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MfgSettings {
+    /// `xemfgStandalone`: XeMFG standalone frame generation.
+    standalone: bool,
+    /// `xemfgFrames` (2-6), or `None` when the file leaves it unset.
+    frames: Option<u32>,
+    /// `xemfgDynamic`: XeMFG's Dynamic MFG.
+    dynamic: bool,
+    /// `xemfgTargetFps`, 0 = just under the display refresh rate.
+    target_fps: u32,
+    /// `xemfgAllow1x`.
+    allow_1x: bool,
+    /// `followGame`.
+    follow_game: bool,
+    /// `mode` is "dynamic" (and `followGame` is off).
+    mode_dynamic: bool,
+    /// DLSS-G `multiplier` (1-6).
+    multiplier: u32,
+    /// `vsyncMode`: 0 game, 1 off, 2 on (legacy).
+    vsync: u32,
+    /// `reflexFrameLimitFps`, 0 = off.
+    reflex_limit: u32,
+}
+
+impl Default for MfgSettings {
+    fn default() -> Self {
+        // The unlocker's own defaults (ControlConfig): follow, 2x, no limits.
+        Self {
+            standalone: false,
+            frames: None,
+            dynamic: false,
+            target_fps: 0,
+            allow_1x: true,
+            follow_game: true,
+            mode_dynamic: false,
+            multiplier: 2,
+            vsync: 0,
+            reflex_limit: 0,
+        }
+    }
+}
+
+fn mfg_mode(mfg: &MfgSettings) -> MfgMode {
+    if mfg.follow_game {
+        MfgMode::Follow
+    } else if mfg.mode_dynamic {
+        MfgMode::Dynamic
+    } else {
+        MfgMode::Fixed
+    }
+}
+
+/// Whether the MFG page is shown: the unlocker was asked for and its external
+/// `mfg\winmm.dll` really loaded (the built-in unlocker has no JSON).
+fn mfg_page_shown() -> bool {
+    larp_gpu::mfg::enabled() && larp_gpu::mfg::external_loaded()
+}
+
+fn mfg_config_path() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    match std::env::var_os(MFG_CONFIG_ENV).filter(|v| !v.is_empty()) {
+        Some(explicit) => {
+            let path = std::path::PathBuf::from(explicit);
+            Some(if path.is_absolute() { path } else { dir.join(path) })
+        }
+        None => Some(dir.join(MFG_CONFIG_FILE)),
+    }
+}
+
+fn mfg_settings() -> MfgSettings {
+    mfg_config_path().map_or_else(MfgSettings::default, |path| mfg_settings_at(&path))
+}
+
+fn mfg_settings_at(path: &std::path::Path) -> MfgSettings {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return MfgSettings::default();
+    };
+    MfgSettings {
+        standalone: json_flag(&text, "xemfgStandalone", false),
+        frames: json_u32(&text, "xemfgFrames").filter(|frames| (2..=6).contains(frames)),
+        dynamic: json_flag(&text, "xemfgDynamic", false),
+        target_fps: json_u32(&text, "xemfgTargetFps")
+            .filter(|fps| *fps <= 1000)
+            .unwrap_or(0),
+        allow_1x: json_flag(&text, "xemfgAllow1x", true),
+        follow_game: json_bool(&text, "followGame", true),
+        mode_dynamic: json_str(&text, "mode") == Some("dynamic"),
+        multiplier: json_u32(&text, "multiplier")
+            .filter(|multiplier| (1..=6).contains(multiplier))
+            .unwrap_or(2),
+        vsync: json_u32(&text, "vsyncMode")
+            .filter(|mode| *mode <= 2)
+            .unwrap_or(0),
+        reflex_limit: json_u32(&text, "reflexFrameLimitFps")
+            .filter(|fps| *fps <= 1000)
+            .unwrap_or(0),
+    }
+}
+
+/// The end of the JSON string that starts at `quote` (the closing quote).
+fn json_string_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let mut at = quote + 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return Some(at),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+fn json_skip_ws(bytes: &[u8], at: &mut usize) {
+    while matches!(bytes.get(*at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *at += 1;
+    }
+}
+
+/// The first non-whitespace byte of a JSON text, a UTF-8 BOM aside.
+fn json_start(bytes: &[u8]) -> usize {
+    let mut at = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    json_skip_ws(bytes, &mut at);
+    at
+}
+
+/// The span of the value of a top-level member of a flat JSON object.
+fn json_member_span(text: &str, key: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut at = json_start(bytes);
+    if bytes.get(at) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let end = json_string_end(bytes, at)?;
+                if depth == 1 && &text[at + 1..end] == key {
+                    let mut colon = end + 1;
+                    json_skip_ws(bytes, &mut colon);
+                    if bytes.get(colon) == Some(&b':') {
+                        let mut value = colon + 1;
+                        json_skip_ws(bytes, &mut value);
+                        return json_value_span(bytes, value);
+                    }
+                }
+                at = end + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                at += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+fn json_value_span(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    match bytes.get(start)? {
+        b'"' => Some((start, json_string_end(bytes, start)? + 1)),
+        b'{' | b'[' => {
+            let (open, close) = (bytes[start], if bytes[start] == b'{' { b'}' } else { b']' });
+            let mut depth = 0usize;
+            let mut at = start;
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'"' => {
+                        at = json_string_end(bytes, at)? + 1;
+                        continue;
+                    }
+                    b if b == open => depth += 1,
+                    b if b == close => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((start, at + 1));
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            None
+        }
+        _ => {
+            let mut end = start;
+            while let Some(&b) = bytes.get(end) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                end += 1;
+            }
+            (end > start).then_some((start, end))
+        }
+    }
+}
+
+fn json_member_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let (start, end) = json_member_span(text, key)?;
+    Some(&text[start..end])
+}
+
+fn json_flag(text: &str, key: &str, default: bool) -> bool {
+    json_member_value(text, key).map_or(default, |value| {
+        matches!(value.trim(), "1" | "true" | "\"1\"" | "\"true\"")
+    })
+}
+
+fn json_bool(text: &str, key: &str, default: bool) -> bool {
+    json_member_value(text, key)
+        .map_or(default, |value| matches!(value.trim(), "true" | "\"true\""))
+}
+
+fn json_u32(text: &str, key: &str) -> Option<u32> {
+    json_member_value(text, key)
+        .and_then(|value| value.trim().trim_matches('"').parse::<u32>().ok())
+}
+
+fn json_str<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let value = json_member_value(text, key)?.trim();
+    value.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// One value written into the unlocker's JSON.
+#[derive(Clone, Copy, Debug)]
+enum MfgValue {
+    /// A 0/1 field (`TryParseUnsigned` in the unlocker).
+    Flag(bool),
+    /// A `true`/`false` field (`followGame`, `TryParseBoolean`).
+    Bool(bool),
+    /// A number.
+    Number(u32),
+    /// A JSON string (the mode).
+    Text(&'static str),
+}
+
+impl MfgValue {
+    fn token(self) -> String {
+        match self {
+            Self::Flag(on) => if on { "1" } else { "0" }.to_owned(),
+            Self::Bool(on) => if on { "true" } else { "false" }.to_owned(),
+            Self::Number(value) => value.to_string(),
+            Self::Text(text) => {
+                let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{text}\"")
+            }
+        }
+    }
+}
+
+/// `text` with only the given members changed: everything else (unknown
+/// fields, `version`, spacing and key order) stays byte for byte.
+fn patch_mfg_members(text: &str, members: &[(&str, MfgValue)]) -> Result<String, String> {
+    let text = if text.trim().is_empty() { "{}" } else { text };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut missing: Vec<(&str, String)> = Vec::new();
+    for &(key, value) in members {
+        let token = value.token();
+        match json_member_span(text, key) {
+            Some((start, end)) => replacements.push((start, end, token)),
+            None => missing.push((key, token)),
+        }
+    }
+    let mut out = text.to_owned();
+    // From the back, so the earlier spans keep their offsets.
+    replacements.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    for (start, end, value) in replacements {
+        out.replace_range(start..end, &value);
+    }
+    if missing.is_empty() {
+        Ok(out)
+    } else {
+        insert_json_members(&out, &missing)
+    }
+}
+
+/// Adds members just before the object's closing brace, keeping the text as
+/// it was (a comma is added only when the last member lacks one).
+fn insert_json_members(text: &str, members: &[(&str, String)]) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let start = json_start(bytes);
+    if bytes.get(start) != Some(&b'{') {
+        return Err("not a JSON object".to_owned());
+    }
+    let mut depth = 0usize;
+    let mut close = None;
+    let mut at = start;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at = json_string_end(bytes, at)
+                    .ok_or_else(|| "unterminated JSON string".to_owned())?
+                    + 1
+            }
+            b'{' => {
+                depth += 1;
+                at += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Err("unbalanced JSON object".to_owned());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    let close = close.ok_or_else(|| "unclosed JSON object".to_owned())?;
+    // After the last real byte of the object, before any trailing whitespace.
+    let insert_at = text[..close]
+        .rfind(|c: char| !c.is_whitespace())
+        .map_or(start + 1, |last| last + 1);
+    let mut added = String::new();
+    for (i, (key, value)) in members.iter().enumerate() {
+        if i > 0 {
+            added.push(',');
+        }
+        added.push('"');
+        added.push_str(key);
+        added.push_str("\":");
+        added.push_str(value);
+    }
+    let mut out = String::with_capacity(text.len() + added.len() + 1);
+    out.push_str(&text[..insert_at]);
+    if !matches!(out.chars().last(), Some('{') | Some(',')) {
+        out.push(',');
+    }
+    out.push_str(&added);
+    out.push_str(&text[insert_at..]);
+    Ok(out)
+}
+
+/// Writes only the given members. The unlocker may rewrite the file at any
+/// moment, so read it again right before patching and retry if it changed
+/// between that read and the write.
+fn write_mfg_members(members: &[(&str, MfgValue)]) -> Result<std::path::PathBuf, String> {
+    let path = mfg_config_path().ok_or_else(|| "the game folder is not known".to_owned())?;
+    let mut text = read_mfg_text(&path)?;
+    for _ in 0..3 {
+        let patched = patch_mfg_members(&text, members)?;
+        let now = read_mfg_text(&path)?;
+        if now == text {
+            write_mfg_text(&path, &patched)?;
+            return Ok(path);
+        }
+        text = now;
+    }
+    let patched = patch_mfg_members(&text, members)?;
+    write_mfg_text(&path, &patched)?;
+    Ok(path)
+}
+
+fn read_mfg_text(path: &std::path::Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        // The unlocker creates it when it first saves one of its settings.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("{}".to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_mfg_text(path: &std::path::Path, text: &str) -> Result<(), String> {
+    // Write beside the file and rename it over, so the unlocker's 100 ms
+    // reader never sees a half-written control file.
+    let tmp = path.with_file_name(format!(
+        "{}.larp.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if std::fs::write(&tmp, text).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------- the MFG page
+
+/// Rows of the `MFG` tab, in the order the page shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MfgRow {
+    Standalone,
+    Frames,
+    Dynamic,
+    TargetFps,
+    Allow1x,
+    FollowGame,
+    Mode,
+    Multiplier,
+    Vsync,
+    ReflexLimit,
+}
+
+const MFG_ROWS: [MfgRow; 10] = [
+    MfgRow::Standalone,
+    MfgRow::Frames,
+    MfgRow::Dynamic,
+    MfgRow::TargetFps,
+    MfgRow::Allow1x,
+    MfgRow::FollowGame,
+    MfgRow::Mode,
+    MfgRow::Multiplier,
+    MfgRow::Vsync,
+    MfgRow::ReflexLimit,
+];
+
+fn nearest_step_idx(steps: &[u32], value: u32) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, step)| step.abs_diff(value))
+        .map_or(0, |(at, _)| at)
+}
+
+fn mode_text(mode: MfgMode) -> &'static str {
+    match mode {
+        MfgMode::Follow => larp_core::i18n::text("menu.mfg.mode.follow"),
+        MfgMode::Dynamic => larp_core::i18n::text("menu.mfg.mode.dynamic"),
+        MfgMode::Fixed => larp_core::i18n::text("menu.mfg.mode.fixed"),
+    }
+}
+
+fn fps_text(fps: u32, zero: &'static str) -> String {
+    if fps == 0 {
+        larp_core::i18n::text(zero).to_owned()
+    } else {
+        format!("{fps} fps")
+    }
+}
+
+impl MfgRow {
+    fn label(self) -> &'static str {
+        let key = match self {
+            Self::Standalone => "menu.controls.mfg_standalone.label",
+            Self::Frames => "menu.controls.mfg_frames.label",
+            Self::Dynamic => "menu.mfg.dynamic.label",
+            Self::TargetFps => "menu.mfg.target_fps.label",
+            Self::Allow1x => "menu.mfg.allow_1x.label",
+            Self::FollowGame => "menu.mfg.follow_game.label",
+            Self::Mode => "menu.mfg.mode.label",
+            Self::Multiplier => "menu.mfg.multiplier.label",
+            Self::Vsync => "menu.mfg.vsync.label",
+            Self::ReflexLimit => "menu.mfg.reflex_limit.label",
+        };
+        larp_core::i18n::text(key)
+    }
+
+    fn about(self) -> &'static str {
+        let key = match self {
+            Self::Standalone => "menu.controls.mfg_standalone.about",
+            Self::Frames => "menu.controls.mfg_frames.about",
+            Self::Dynamic => "menu.mfg.dynamic.about",
+            Self::TargetFps => "menu.mfg.target_fps.about",
+            Self::Allow1x => "menu.mfg.allow_1x.about",
+            Self::FollowGame => "menu.mfg.follow_game.about",
+            Self::Mode => "menu.mfg.mode.about",
+            Self::Multiplier => "menu.mfg.multiplier.about",
+            Self::Vsync => "menu.mfg.vsync.about",
+            Self::ReflexLimit => "menu.mfg.reflex_limit.about",
+        };
+        larp_core::i18n::text(key)
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            // Vulkan fixes its present mode at swap-chain creation
+            // (`overlay_vulkan.cpp`), so a restart is the safe mark.
+            Self::Vsync => "restart",
+            _ => "now",
+        }
+    }
+
+    fn value(self, mfg: &MfgSettings) -> String {
+        match self {
+            Self::Standalone => on_off_text(mfg.standalone).to_owned(),
+            Self::Frames => mfg.frames.map_or_else(
+                || larp_core::i18n::text("menu.choice.auto").to_owned(),
+                |frames| format!("{frames}x"),
+            ),
+            Self::Dynamic => on_off_text(mfg.dynamic).to_owned(),
+            Self::TargetFps => fps_text(mfg.target_fps, "menu.mfg.fps.unlimited"),
+            Self::Allow1x => on_off_text(mfg.allow_1x).to_owned(),
+            Self::FollowGame => on_off_text(mfg.follow_game).to_owned(),
+            Self::Mode => mode_text(mfg_mode(mfg)).to_owned(),
+            Self::Multiplier => {
+                if mfg.multiplier <= 1 {
+                    larp_core::i18n::text("menu.choice.off").to_owned()
+                } else {
+                    format!("{}x", mfg.multiplier)
+                }
+            }
+            Self::Vsync => match mfg.vsync {
+                1 => larp_core::i18n::text("menu.mfg.vsync.off").to_owned(),
+                2 => larp_core::i18n::text("menu.mfg.vsync.on").to_owned(),
+                _ => larp_core::i18n::text("menu.mfg.vsync.game").to_owned(),
+            },
+            Self::ReflexLimit => fps_text(mfg.reflex_limit, "menu.choice.off"),
+        }
+    }
+
+    fn choice_count(self) -> usize {
+        match self {
+            Self::Standalone | Self::Dynamic | Self::Allow1x | Self::FollowGame | Self::Vsync => 2,
+            Self::Frames => MFG_FRAME_CHOICES.len(),
+            Self::TargetFps | Self::ReflexLimit => MFG_FPS_STEPS.len(),
+            Self::Mode => 3,
+            Self::Multiplier => MFG_MULTIPLIER_CHOICES.len(),
+        }
+    }
+
+    fn current_idx(self, mfg: &MfgSettings) -> usize {
+        match self {
+            Self::Standalone => usize::from(mfg.standalone),
+            Self::Frames => mfg
+                .frames
+                .and_then(|frames| MFG_FRAME_CHOICES.iter().position(|&choice| choice == frames))
+                .unwrap_or(0),
+            Self::Dynamic => usize::from(mfg.dynamic),
+            Self::TargetFps => nearest_step_idx(MFG_FPS_STEPS, mfg.target_fps),
+            Self::Allow1x => usize::from(mfg.allow_1x),
+            Self::FollowGame => usize::from(mfg.follow_game),
+            Self::Mode => match mfg_mode(mfg) {
+                MfgMode::Follow => 0,
+                MfgMode::Dynamic => 1,
+                MfgMode::Fixed => 2,
+            },
+            Self::Multiplier => MFG_MULTIPLIER_CHOICES
+                .iter()
+                .position(|&choice| choice == mfg.multiplier)
+                .unwrap_or(0),
+            Self::Vsync => MFG_VSYNC_CHOICES
+                .iter()
+                .position(|&choice| choice == mfg.vsync)
+                .unwrap_or(0),
+            Self::ReflexLimit => nearest_step_idx(MFG_FPS_STEPS, mfg.reflex_limit),
+        }
+    }
+
+    fn choice_text(self, idx: usize) -> String {
+        match self {
+            Self::Standalone | Self::Dynamic | Self::Allow1x | Self::FollowGame => {
+                on_off_text(idx != 0).to_owned()
+            }
+            Self::Frames => {
+                format!("{}x", MFG_FRAME_CHOICES[idx.min(MFG_FRAME_CHOICES.len() - 1)])
+            }
+            Self::TargetFps => fps_text(
+                MFG_FPS_STEPS[idx.min(MFG_FPS_STEPS.len() - 1)],
+                "menu.mfg.fps.unlimited",
+            ),
+            Self::Mode => match idx {
+                0 => mode_text(MfgMode::Follow).to_owned(),
+                1 => mode_text(MfgMode::Dynamic).to_owned(),
+                _ => mode_text(MfgMode::Fixed).to_owned(),
+            },
+            Self::Multiplier => format!(
+                "{}x",
+                MFG_MULTIPLIER_CHOICES[idx.min(MFG_MULTIPLIER_CHOICES.len() - 1)]
+            ),
+            Self::Vsync => match MFG_VSYNC_CHOICES[idx.min(MFG_VSYNC_CHOICES.len() - 1)] {
+                1 => larp_core::i18n::text("menu.mfg.vsync.off").to_owned(),
+                _ => larp_core::i18n::text("menu.mfg.vsync.game").to_owned(),
+            },
+            Self::ReflexLimit => fps_text(
+                MFG_FPS_STEPS[idx.min(MFG_FPS_STEPS.len() - 1)],
+                "menu.choice.off",
+            ),
+        }
+    }
+
+    /// The JSON members this row's choice rewrites. The mode-related rows also
+    /// keep `followGame` and `mode` consistent: the unlocker's parser rejects
+    /// `mode:"follow"` while `followGame` is false.
+    fn changes(self, idx: usize) -> Vec<(&'static str, MfgValue)> {
+        match self {
+            Self::Standalone => vec![("xemfgStandalone", MfgValue::Flag(idx != 0))],
+            Self::Frames => vec![(
+                "xemfgFrames",
+                MfgValue::Number(MFG_FRAME_CHOICES[idx.min(MFG_FRAME_CHOICES.len() - 1)]),
+            )],
+            Self::Dynamic => vec![("xemfgDynamic", MfgValue::Flag(idx != 0))],
+            Self::TargetFps => vec![(
+                "xemfgTargetFps",
+                MfgValue::Number(MFG_FPS_STEPS[idx.min(MFG_FPS_STEPS.len() - 1)]),
+            )],
+            Self::Allow1x => vec![("xemfgAllow1x", MfgValue::Flag(idx != 0))],
+            Self::FollowGame => {
+                if idx == 0 {
+                    vec![
+                        ("followGame", MfgValue::Bool(false)),
+                        ("mode", MfgValue::Text("fixed")),
+                    ]
+                } else {
+                    vec![
+                        ("followGame", MfgValue::Bool(true)),
+                        ("mode", MfgValue::Text("follow")),
+                    ]
+                }
+            }
+            Self::Mode => match idx {
+                0 => vec![
+                    ("followGame", MfgValue::Bool(true)),
+                    ("mode", MfgValue::Text("follow")),
+                ],
+                1 => vec![
+                    ("followGame", MfgValue::Bool(false)),
+                    ("mode", MfgValue::Text("dynamic")),
+                ],
+                _ => vec![
+                    ("followGame", MfgValue::Bool(false)),
+                    ("mode", MfgValue::Text("fixed")),
+                ],
+            },
+            Self::Multiplier => vec![
+                (
+                    "multiplier",
+                    MfgValue::Number(
+                        MFG_MULTIPLIER_CHOICES[idx.min(MFG_MULTIPLIER_CHOICES.len() - 1)],
+                    ),
+                ),
+                ("followGame", MfgValue::Bool(false)),
+                ("mode", MfgValue::Text("fixed")),
+            ],
+            Self::Vsync => vec![(
+                "vsyncMode",
+                MfgValue::Number(MFG_VSYNC_CHOICES[idx.min(MFG_VSYNC_CHOICES.len() - 1)]),
+            )],
+            Self::ReflexLimit => vec![(
+                "reflexFrameLimitFps",
+                MfgValue::Number(MFG_FPS_STEPS[idx.min(MFG_FPS_STEPS.len() - 1)]),
+            )],
+        }
+    }
+}
+
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
         ControlRow::Profile => (
-            "Controls profile",
-            mouse::profile().label().to_owned(),
+            larp_core::i18n::text("menu.controls.profile.label"),
+            profile_label(mouse::profile()).to_owned(),
             "preset",
-            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
+            larp_core::i18n::text("menu.controls.profile.about"),
         ),
         ControlRow::Enabled => (
-            "Mouse & keyboard",
-            on_off(mouse::live_enabled()),
+            larp_core::i18n::text("menu.controls.enabled.label"),
+            on_off_text(mouse::live_enabled()).to_owned(),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
+            larp_core::i18n::text("menu.controls.enabled.about"),
         ),
         ControlRow::Sensitivity => (
-            "Mouse sensitivity",
+            larp_core::i18n::text("menu.controls.sensitivity.label"),
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            larp_core::i18n::text("menu.controls.sensitivity.about"),
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
-            on_off(mouse::look_invert_y()),
+            larp_core::i18n::text("menu.controls.invert_y.label"),
+            on_off_text(mouse::look_invert_y()).to_owned(),
             "now",
-            "Invert vertical mouse camera look.",
+            larp_core::i18n::text("menu.controls.invert_y.about"),
         ),
         ControlRow::WheelInvert => (
-            "Invert wheel scroll",
-            on_off(mouse::wheel_invert()),
+            larp_core::i18n::text("menu.controls.wheel_invert.label"),
+            on_off_text(mouse::wheel_invert()).to_owned(),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            larp_core::i18n::text("menu.controls.wheel_invert.about"),
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
-            match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
-            },
+            larp_core::i18n::text("menu.controls.vehicle_auto_center.label"),
+            auto_center_value(match mouse::vehicle_auto_center_mode() {
+                mouse::AutoCenterMode::Off => 0,
+                mouse::AutoCenterMode::Auto => 1,
+                mouse::AutoCenterMode::On => 2,
+            })
+            .to_owned(),
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            larp_core::i18n::text("menu.controls.vehicle_auto_center.about"),
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
@@ -1088,13 +1864,13 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
-            (m.label, mouse::format_binding(m.key), "rebind", m.about)
+            (bind_label(&m), mouse::format_binding(m.key), "rebind", bind_about(&m))
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
+            larp_core::i18n::text("menu.controls.reset.label"),
+            larp_core::i18n::text("menu.controls.value.choose").to_owned(),
             "action",
-            "Reset to the Classic PC layout and default mouse settings.",
+            larp_core::i18n::text("menu.controls.reset.about"),
         ),
     }
 }
@@ -1110,7 +1886,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                larp_core::i18n::text("menu.controls.about_page"),
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1133,18 +1909,22 @@ fn show_controls(s: &State) {
             _ => Tone::Now,
         };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(
+                VALUE_AT,
+                larp_core::i18n::text("menu.controls.press_key"),
+                Tone::Later,
+            ));
+            spans.push(span(WHEN_AT, tag_text("listening"), Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
         }
         rows.push(row(
             if selected {
@@ -1168,15 +1948,14 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        larp_core::i18n::text("menu.controls.effect.rebind").to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
+        larp_core::i18n::format(
+            "menu.controls.effect.default",
+            &[&mouse::CONTROLS[i].default_text],
         )
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
-            .to_owned()
+        larp_core::i18n::text("menu.controls.effect.applies").to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -1196,11 +1975,12 @@ fn show_controls(s: &State) {
     }
 
     let max_status = (COLUMNS - 2) as usize;
-    let mut status = s
-        .menu
-        .note
-        .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+    let mut status = s.menu.note.clone().unwrap_or_else(|| {
+        larp_core::i18n::format(
+            "menu.controls.file",
+            &[&mouse::controls_path().display()],
+        )
+    });
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -1216,11 +1996,138 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        larp_core::i18n::text("menu.controls.hint.rebind")
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        larp_core::i18n::text("menu.controls.hint.edit")
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        larp_core::i18n::text("menu.controls.hint.browse")
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
+fn apply_mfg_edit(s: &mut State, row: MfgRow, idx: usize) {
+    let value = row.choice_text(idx);
+    match write_mfg_members(&row.changes(idx)) {
+        Ok(path) => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let msg = larp_core::i18n::format("menu.controls.note.mfg", &[&value, &file]);
+            println!("settings       menu: {msg}");
+            s.menu.note = Some(msg);
+        }
+        Err(e) => {
+            s.menu.note = Some(larp_core::i18n::format(
+                "menu.controls.note.mfg_failed",
+                &[&e],
+            ));
+        }
+    }
+}
+
+fn act_on_mfg(s: &mut State, act: u32) {
+    let at = s.menu.cursor[TAB_MFG].min(MFG_ROWS.len() - 1);
+    let row = MFG_ROWS[at];
+    s.menu.note = None;
+    if let Some(e) = s.menu.edit {
+        let n = row.choice_count();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            apply_mfg_edit(s, row, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.cursor[TAB_MFG] = (at + MFG_ROWS.len() - 1) % MFG_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[TAB_MFG] = (at + 1) % MFG_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = page_step(TAB_MFG, false);
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = page_step(TAB_MFG, true);
+    } else if act & CONFIRM != 0 {
+        s.menu.edit = Some(row.current_idx(&mfg_settings()));
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+fn show_mfg(s: &State) {
+    let mfg = mfg_settings();
+    let at = s.menu.cursor[TAB_MFG].min(MFG_ROWS.len() - 1);
+    let mut rows = Vec::new();
+    rows.push(title_row(TAB_MFG));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("menu.mfg.about_page"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, MFG_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for (i, &item) in MFG_ROWS.iter().enumerate() {
+        let selected = i == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, item.label(), label_tone)];
+        let tag = item.tag();
+        let tag_tone = if tag == "restart" { Tone::Later } else { Tone::Now };
+        if selected && let Some(e) = s.menu.edit {
+            spans.push(span(
+                VALUE_AT,
+                format!("< {} >", item.choice_text(e)),
+                Tone::Value,
+            ));
+            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+        } else {
+            spans.push(span(VALUE_AT, item.value(&mfg), Tone::Value));
+            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+        }
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            spans,
+        ));
+    }
+    rows.push(rule());
+    let selected = MFG_ROWS[at];
+    let mut about = wrap(selected.about(), (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let max_status = (COLUMNS - 2) as usize;
+    let mut status = s.menu.note.clone().unwrap_or_else(|| {
+        mfg_config_path()
+            .map(|path| larp_core::i18n::format("menu.controls.file", &[&path.display()]))
+            .unwrap_or_default()
+    });
+    if status.len() > max_status {
+        let keep = max_status.saturating_sub(3);
+        let tail: String = status
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        status = format!("...{tail}");
+    }
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        larp_core::i18n::text("menu.mfg.hint.edit")
+    } else {
+        larp_core::i18n::text("menu.mfg.hint.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
@@ -1243,6 +2150,10 @@ fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);
+        return;
+    }
+    if page == TAB_MFG {
+        show_mfg(s);
         return;
     }
     let list = on_page(s, page);
@@ -1392,6 +2303,155 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// The message keys of a locale file, read the way the build reads it:
+    /// only the `"key": "text"` entries inside the `messages` object.
+    fn message_keys(locale: &str) -> BTreeSet<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("locales")
+            .join(locale);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut keys = BTreeSet::new();
+        let mut in_messages = false;
+        for line in text.lines() {
+            if !in_messages {
+                if line.contains("\"messages\"") && line.contains('{') {
+                    in_messages = true;
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('}') {
+                break;
+            }
+            let Some(after_quote) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let Some((key, rest)) = after_quote.split_once("\":") else {
+                continue;
+            };
+            if rest.trim_start().starts_with('"') {
+                keys.insert(key.to_owned());
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn english_and_simplified_chinese_share_every_menu_controls_key() {
+        let en = message_keys("en.json");
+        let zh = message_keys("zh-CN.json");
+        assert_eq!(en, zh, "en.json and zh-CN.json key sets differ");
+        assert!(en.contains("menu.page.controls"));
+        let controls: Vec<&String> = en
+            .iter()
+            .filter(|key| key.starts_with("menu.controls."))
+            .collect();
+        assert!(
+            controls.len() > 100,
+            "expected the Controls page to be localized, found {} menu.controls keys",
+            controls.len()
+        );
+        for key in controls {
+            assert!(zh.contains(key), "zh-CN.json is missing {key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mfg_config_tests {
+    use super::*;
+
+    /// The unlocker's real file, as generated.
+    const SAMPLE: &str = r#"{"followGame":true,"mode":"follow","multiplier":2,"dynamicTargetFrameRate":0,"dlssgPreset":0,"dlssgDefaults":1,"vsyncMode":0,"reflexFrameLimitFps":0,"generatedOnlyDebug":false,"intervalLogging":false,"version":13,"xemfgStandalone":1,"xemfgFrames":2,"xemfgDynamic":0,"xemfgTargetFps":0,"xemfgRounding":1,"xemfgAllow1x":1,"xemfgTargetAsCap":0}"#;
+
+    #[test]
+    fn changing_two_settings_keeps_every_other_field_and_version() {
+        let patched = patch_mfg_members(
+            SAMPLE,
+            &[
+                ("xemfgStandalone", MfgValue::Flag(false)),
+                ("xemfgFrames", MfgValue::Number(4)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            patched,
+            r#"{"followGame":true,"mode":"follow","multiplier":2,"dynamicTargetFrameRate":0,"dlssgPreset":0,"dlssgDefaults":1,"vsyncMode":0,"reflexFrameLimitFps":0,"generatedOnlyDebug":false,"intervalLogging":false,"version":13,"xemfgStandalone":0,"xemfgFrames":4,"xemfgDynamic":0,"xemfgTargetFps":0,"xemfgRounding":1,"xemfgAllow1x":1,"xemfgTargetAsCap":0}"#
+        );
+        assert_eq!(json_member_value(&patched, "version"), Some("13"));
+        assert_eq!(json_member_value(&patched, "followGame"), Some("true"));
+        assert_eq!(json_member_value(&patched, "xemfgTargetAsCap"), Some("0"));
+    }
+
+    #[test]
+    fn one_numeric_setting_changes_and_the_rest_stays_byte_for_byte() {
+        let expected = SAMPLE.replace(r#""reflexFrameLimitFps":0"#, r#""reflexFrameLimitFps":120"#);
+        assert_eq!(
+            patch_mfg_members(SAMPLE, &[("reflexFrameLimitFps", MfgValue::Number(120))]).unwrap(),
+            expected
+        );
+        let expected = SAMPLE.replace(r#""xemfgTargetFps":0"#, r#""xemfgTargetFps":90"#);
+        assert_eq!(
+            patch_mfg_members(SAMPLE, &[("xemfgTargetFps", MfgValue::Number(90))]).unwrap(),
+            expected
+        );
+        let patched = patch_mfg_members(SAMPLE, &[("xemfgTargetFps", MfgValue::Number(90))]).unwrap();
+        assert_eq!(json_member_value(&patched, "version"), Some("13"));
+        assert_eq!(json_member_value(&patched, "dlssgDefaults"), Some("1"));
+    }
+
+    #[test]
+    fn missing_settings_are_added_without_touching_the_rest() {
+        assert_eq!(
+            patch_mfg_members(
+                r#"{"version":13}"#,
+                &[
+                    ("xemfgStandalone", MfgValue::Flag(true)),
+                    ("xemfgFrames", MfgValue::Number(3)),
+                ],
+            )
+            .unwrap(),
+            r#"{"version":13,"xemfgStandalone":1,"xemfgFrames":3}"#
+        );
+        let only = patch_mfg_members(SAMPLE, &[("xemfgStandalone", MfgValue::Flag(false))]).unwrap();
+        assert_eq!(json_member_value(&only, "xemfgStandalone"), Some("0"));
+        assert_eq!(json_member_value(&only, "xemfgFrames"), Some("2"));
+    }
+
+    #[test]
+    fn mode_and_follow_game_write_their_json_types_and_leave_the_rest() {
+        let patched = patch_mfg_members(
+            SAMPLE,
+            &[
+                ("followGame", MfgValue::Bool(false)),
+                ("mode", MfgValue::Text("dynamic")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(json_member_value(&patched, "followGame"), Some("false"));
+        assert_eq!(json_member_value(&patched, "mode"), Some("\"dynamic\""));
+        assert_eq!(json_member_value(&patched, "version"), Some("13"));
+        assert_eq!(json_member_value(&patched, "multiplier"), Some("2"));
+    }
+
+    #[test]
+    fn a_nested_unknown_field_with_the_same_name_is_left_alone() {
+        let text = r#"{"version":13,"unknown":{"xemfgFrames":9,"a":[1,2]},"xemfgFrames":2}"#;
+        assert_eq!(
+            patch_mfg_members(text, &[("xemfgFrames", MfgValue::Number(3))]).unwrap(),
+            r#"{"version":13,"unknown":{"xemfgFrames":9,"a":[1,2]},"xemfgFrames":3}"#
+        );
+    }
 }
 
 #[cfg(test)]

@@ -418,6 +418,16 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    // A generator named and there, with no frames asked for: the count, not
+    // the generator, is what keeps frame generation off (the two are separate
+    // settings: LARP_FRAME_GENERATOR picks what generates, LARP_FRAME_GENERATION
+    // how many).
+    if asked == 0 && ASKED_GENERATOR.load(Relaxed) != 0 {
+        lines.push(format!(
+            "frame generation: {name} is there, but no frames are asked for (LARP_FRAME_GENERATION = off): set it \
+             to 2x..6x (or 2..6) or the Frame generation row, and the next present generates"
+        ));
+    }
     lines
 }
 
@@ -1272,6 +1282,11 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// A present is being made out of [`PRESENTING`]'s lock ([`pacer`]): a
+/// resize or a generator change waits for it before touching the swap
+/// chain, as the presents made under the lock were waited for.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
@@ -1394,9 +1409,12 @@ impl Presenting {
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// list of ours, with the planes over it. True where the list ran: the
+    /// caller presents ([`present_chain`]) after letting the lock go, so a
+    /// present that waits for the screen's refresh never holds the title's
+    /// own present back.
+    fn show(&mut self, host: &Host, shown: Shown) -> bool {
+        let Some(pictures) = self.pictures.clone() else { return false };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1406,7 +1424,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1444,6 +1462,12 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
+                if crate::ring::enabled() {
+                    // The displayed picture (generated or the title's), the
+                    // planes over it and the panel alike: into the ring.
+                    to(&mut state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    crate::ring::record(host, list, &back, format);
+                }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
@@ -1451,33 +1475,28 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
-    }
-
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        ran
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// pictures are let go and the title's own picture is due now (the
+    /// [`pacer`] shows it, out of this lock, so a present that waits for the
+    /// screen's refresh does not hold the title back).
+    fn catch_up(&mut self) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
+        let mut kept = false;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
+                Shown::Kept => kept = true,
             }
+        }
+        if kept {
+            LATE.fetch_add(1, Relaxed);
+            self.waiting.push_front((Instant::now(), Shown::Kept));
         }
     }
 
@@ -1966,7 +1985,14 @@ fn switch(
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
+            p.catch_up();
+            p.waiting.clear();
+            // A present of ours may be in flight out of the lock: wait for
+            // it (bounded) before the caller presents the title's own.
+            let until = Instant::now() + Duration::from_secs(2);
+            while IN_FLIGHT.load(Relaxed) && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(200));
+            }
             p.wait();
             p.land();
         }
@@ -2047,8 +2073,9 @@ pub(crate) fn present(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    // What still waits is shown in the window as it was when it was made,
+    // by [`pacer`] out of this lock.
+    p.catch_up();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2327,10 +2354,13 @@ pub(crate) fn present(
                 );
             }
         }
-        // The title's picture is in ours: shown from there, once.
+        // The title's picture is in ours: due now, shown by [`pacer`] out of
+        // this lock (a present that waits for the screen's refresh must not
+        // hold the title's own present back).
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.waiting.push_front((Instant::now(), Shown::Kept));
+        WAITING.notify_one();
         return true;
     }
     p.failures = 0;
@@ -2338,16 +2368,19 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
+    // Each picture at its own step of the title's frame time, counted from
+    // the moment the generation was recorded (the latest present of the
+    // title's): the generated ones at the steps after it, the title's own at
+    // the next present. A frame that comes late is not chased: its times are
+    // ahead of this moment, and one the pacer finds already due is shown at
+    // once (`take_due`), never a burst of past times.
     let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    let base = Instant::now();
+    for k in 0..each {
+        p.waiting.push_back((base + step * (k + 1), Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((base + step * (each + 1), Shown::Kept));
+    p.anchor = None;
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2356,7 +2389,16 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    // A present of ours may be in flight out of the lock: wait for it
+    // before the swap chain is touched (bounded: a removed device never
+    // returns from its present).
+    let until = Instant::now() + Duration::from_secs(2);
     let mut presenting = held(&PRESENTING);
+    while IN_FLIGHT.load(Relaxed) && Instant::now() < until {
+        drop(presenting);
+        std::thread::sleep(Duration::from_micros(200));
+        presenting = held(&PRESENTING);
+    }
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2364,14 +2406,6 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
-}
-
-/// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
-fn pace_from_made() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
@@ -2391,11 +2425,31 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Presents the swap chain's current frame at interval 0: the even pace is
+/// [`pacer`]'s own (absolute times), not DXGI's wait for a refresh — a
+/// blocking present measured 340 to 400 ms of GPU waiting a frame with the
+/// rest of the layer's lists behind it on the queue. Called out of
+/// [`PRESENTING`]'s lock all the same.
+fn present_chain(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
+    // The display's own cadence, which `host`'s meter does not see on this
+    // path: there the title's present is counted where it is replaced by
+    // ours, and these presents are made by this thread.
+    let mut window_started = Instant::now();
+    let mut window_presents = 0u32;
+    let mut window_title = TITLE_FRAMES.load(Relaxed);
+    let mut last_shown: Option<Instant> = None;
+    let mut intervals: Vec<u32> = Vec::new();
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
@@ -2437,12 +2491,67 @@ fn pacer() {
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
+                    let mut present = None;
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        let ran = {
+                            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                            p.show(host, shown)
+                        };
+                        if ran {
+                            present = Some(p.swap_chain.clone());
+                            IN_FLIGHT.store(true, Relaxed);
+                        }
+                    }
+                    if let Some(chain) = present {
+                        // The present waits for the screen's refresh: out of
+                        // the lock, so the title's own present is never held
+                        // behind it.
+                        drop(presenting);
+                        present_chain(&chain);
+                        // The display's cadence: each time taken where the
+                        // present call returned, and the title's frames it
+                        // carries, reported every ~5 s while the pacer runs.
+                        let now = Instant::now();
+                        window_presents += 1;
+                        if let Some(before) = last_shown.replace(now) {
+                            intervals.push(now.duration_since(before).as_micros().min(u128::from(u32::MAX)) as u32);
+                        }
+                        if window_started.elapsed() >= Duration::from_secs(5) {
+                            intervals.sort_unstable();
+                            let at = |share: f64| {
+                                if intervals.is_empty() {
+                                    0.0
+                                } else {
+                                    f64::from(intervals[((intervals.len() - 1) as f64 * share).round() as usize]) / 1e3
+                                }
+                            };
+                            let seconds = window_started.elapsed().as_secs_f64();
+                            let title = TITLE_FRAMES.load(Relaxed);
+                            tracing::info!(
+                                presents = window_presents,
+                                display_fps = window_presents as f64 / seconds,
+                                title_fps = title.saturating_sub(window_title) as f64 / seconds,
+                                median_ms = at(0.5),
+                                p95_ms = at(0.95),
+                                shortest_ms = at(0.0),
+                                longest_ms = at(1.0),
+                                "frame generation: the display's presents by the pacer (times between them, each where Present returned)"
+                            );
+                            window_started = Instant::now();
+                            window_presents = 0;
+                            window_title = title;
+                            intervals.clear();
+                        }
+                        // The present call is over; a resize or a generator
+                        // change may touch the swap chain again. (Stored
+                        // before the lock is taken back: a thread waiting for
+                        // it may hold that lock.)
+                        IN_FLIGHT.store(false, Relaxed);
+                        presenting = held(&PRESENTING);
+                        continue;
                     }
                     presenting
                 }

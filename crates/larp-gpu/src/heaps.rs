@@ -10,9 +10,12 @@
 //! A piece is whole multiples of 64 KiB, the alignment D3D12 places a
 //! buffer on; it is given back when the host destroys the buffer, by a
 //! private-data object of the buffer's that the host releases then (as
-//! `crate::host`'s `Gone`). The layer lets a buffer go only once the
-//! submissions that name it have finished (`crate::host::retire`, a list's
-//! reset), so a piece is never taken again while the card may use it.
+//! `crate::host`'s `Gone`), and is free for the next allocation at once. The
+//! layer lets a buffer go only once the submissions that name it have
+//! finished (`crate::host::retire`, a list's reset), so a piece is never
+//! taken again while the card may use it. (A piece held for the fence cost
+//! 30 to 50% of the frame rate: the free ones lagged a frame and the pools
+//! made heaps instead, `crate::heaps`' measured note.)
 //!
 //! What a piece holds when it is taken again is what the buffer before it
 //! held: a committed buffer starts zeroed, a placed one does not. So only
@@ -195,6 +198,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
+    HEAPS_MADE.fetch_add(1, Ordering::Relaxed);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
         device,
@@ -320,11 +324,29 @@ impl Piece {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
+            // Back to the free ones at once: the callers hold a buffer while
+            // the card may read it (`crate::host::retire`, a list's keep), as
+            // the module comment says. A piece held for the fence measured
+            // 30 to 50% of a frame's rate (the free pieces lagged a frame, and
+            // the pools made heaps instead): the layer takes the risk of a
+            // caller that let one go too early, not that cost.
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
     }
+}
+
+/// Buffers [`buffer`] gave up on (a size over [`MOST`], or no heap to make):
+/// the caller makes a committed one instead.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Heaps of the pools made ([`take`]): a heap a frame is a 128 MB allocation
+/// of the graphics kernel's.
+static HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Buffers that fell back to committed and heaps made, since the last call.
+pub(crate) fn take_fallbacks() -> [u64; 2] {
+    [REFUSED.swap(0, Ordering::Relaxed), HEAPS_MADE.swap(0, Ordering::Relaxed)]
 }
 
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
@@ -342,9 +364,13 @@ pub(crate) fn buffer(
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let Some((heap, number, at)) = take(device, kind, len) else {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -463,4 +489,26 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_piece_returns_to_the_free_ones() {
+        let piece = Box::into_raw(Box::new(Piece {
+            methods: &METHODS,
+            refs: AtomicU32::new(1),
+            pool: crate::hostmem::Pool::Bind,
+            kind: Kind::Shared,
+            heap: usize::MAX,
+            at: 0,
+            len: STEP,
+        }));
+        // SAFETY: a piece as `buffer` makes one, with its one reference; its
+        // last release gives it back at once (the heap number is one no pool
+        // has, so the give is a no-op).
+        assert_eq!(unsafe { Piece::release(piece.cast()) }, 0);
+    }
 }

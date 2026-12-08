@@ -461,6 +461,10 @@ pub(crate) struct Hosted {
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
+    /// Whether its texture is counted in [`ALIVE`]: false on a texture a
+    /// relocation supersedes, whose count the one that takes its place
+    /// carries — one host texture is alive through a move, not two.
+    accounted: AtomicBool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -522,6 +526,7 @@ impl Hosted {
             rest: SHADER_READ,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            accounted: AtomicBool::new(true),
         })
     }
 
@@ -626,6 +631,49 @@ impl Hosted {
         matches!(self.made.get(), Some(None))
     }
 
+    /// A texture of the same description and rest state that takes this
+    /// one's place in the registry, its content copied into `texture`
+    /// (`bytes`): counted in this one's stead once [`relocate`] puts it
+    /// there (`accounted`), and sent ahead of submission `sent`'s lists.
+    /// Not counted yet when this returns: a relocation that gives up drops
+    /// it without an alive texture's count going away.
+    pub(crate) fn with_texture(&self, texture: ID3D12Resource, bytes: u64, sent: u64) -> Hosted {
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(true),
+            sent: AtomicU64::new(sent),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+            accounted: AtomicBool::new(false),
+        }
+    }
+
+    /// The raw resource its texture was made as, for `crate::texheap`'s
+    /// sweep (`None`: not made).
+    pub(crate) fn resource_raw(&self) -> Option<usize> {
+        use windows::core::Interface;
+        self.made.get()?.as_ref().map(|(texture, _)| texture.as_raw() as usize)
+    }
+
+    /// The host's description of it.
+    pub(crate) fn host_desc(&self) -> D3D12_RESOURCE_DESC {
+        self.desc
+    }
+
+    /// The title's description it is made from.
+    pub(crate) fn title_desc(&self) -> [u32; 14] {
+        self.title
+    }
+
     /// An entry of the registry holds it from now on.
     fn enter(&self) {
         self.entries.fetch_add(1, Relaxed);
@@ -666,13 +714,20 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
-        ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
-        let by = &ALIVE_BY[size_class(bytes)];
-        by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
-        RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
+        // A texture a relocation superseded leaves its count to the one that
+        // took its place: the resource is still retired here, but the host
+        // texture alive is that one.
+        if self.accounted.load(Relaxed) {
+            ALIVE[0].fetch_sub(1, Relaxed);
+            ALIVE[1].fetch_sub(bytes, Relaxed);
+            let by = &ALIVE_BY[size_class(bytes)];
+            by[0].fetch_sub(1, Relaxed);
+            by[1].fetch_sub(bytes, Relaxed);
+            RETIRED[self.kind].fetch_add(1, Relaxed);
+        }
+        // A running submission may still read it (its heap's placement is
+        // forgotten for the compaction's sweep).
+        crate::texheap::placed_gone(&texture);
         crate::host::retire(texture);
     }
 }
@@ -2593,6 +2648,88 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+}
+
+/// The registry's texture whose raw resource is `raw`, with every address
+/// key that holds it (a mip handle's or a title texture's): for
+/// `crate::texheap`'s compaction, which moves a texture out of a nearly
+/// empty heap.
+pub(crate) fn hosted_by_resource(raw: usize) -> Option<(Arc<Hosted>, Vec<u64>)> {
+    with_registry(|r| {
+        let hosted = r.entries.values().find(|e| e.hosted.resource_raw() == Some(raw))?.hosted.clone();
+        let keys = r.entries.iter().filter(|(_, e)| Arc::ptr_eq(&e.hosted, &hosted)).map(|(a, _)| *a).collect();
+        Some((hosted, keys))
+    })
+}
+
+/// Whether `hosted` is held on a slot: a relocation must skip it, the slot
+/// would go on reading its old resource (`texevents::hold` keeps a held
+/// slot as it is).
+pub(crate) fn hosted_held(hosted: &Arc<Hosted>) -> bool {
+    if HOLDING.load(Relaxed) == 0 {
+        return false;
+    }
+    held().values().any(|h| Arc::ptr_eq(&h.hosted, hosted))
+}
+
+/// Whether `hosted` is a texture kept for a released slot
+/// ([`Registry::lingering`]) or waits behind a handle's entry
+/// ([`Registry::waiting`]): not moved.
+fn hosted_pinned(hosted: &Arc<Hosted>) -> bool {
+    with_registry(|r| {
+        r.lingering.values().any(|(_, h)| Arc::ptr_eq(h, hosted))
+            || r.waiting.values().flatten().any(|e| Arc::ptr_eq(&e.hosted, hosted))
+    })
+}
+
+/// The registry's entry at every key that holds `old` is `new`: the slots
+/// showing those keys are made again by the caller ([`slots_showing`],
+/// `crate::descriptor::remake`), and `new` takes `old`'s count as the host
+/// texture alive. Empty if `old` is held, lingering, waiting, or in no
+/// entry: nothing is changed then, and `new` (not counted) may be dropped.
+pub(crate) fn relocate(old: &Arc<Hosted>, new: &Arc<Hosted>) -> Vec<u64> {
+    if hosted_held(old) || hosted_pinned(old) {
+        return Vec::new();
+    }
+    with_registry(|r| {
+        let keys: Vec<u64> =
+            r.entries.iter().filter(|(_, e)| Arc::ptr_eq(&e.hosted, old)).map(|(a, _)| *a).collect();
+        if keys.is_empty() {
+            return keys;
+        }
+        for address in &keys {
+            if let Some(e) = r.entries.get_mut(address) {
+                e.hosted = new.clone();
+            }
+            if let Some(slots) = r.by_address.get_mut(address) {
+                for (_, hosted) in slots.iter_mut() {
+                    if Arc::ptr_eq(hosted, old) {
+                        *hosted = new.clone();
+                    }
+                }
+            }
+            crate::descriptor::stage::changed(*address, address + 1);
+        }
+        old.entries.store(0, Relaxed);
+        old.left.store(true, Relaxed);
+        new.entries.store(keys.len() as u32, Relaxed);
+        new.left.store(false, Relaxed);
+        // The old one carried the count: the new one carries it from here.
+        old.accounted.store(false, Relaxed);
+        new.accounted.store(true, Relaxed);
+        keys
+    })
+}
+
+/// Uploads of texture events waiting for a drain: a relocation waits until
+/// none is (one would be copied into the resource being left).
+pub(crate) fn uploads_waiting() -> usize {
+    with_queue(|q| q.uploads.len())
+}
+
+/// The texture events' serial: unchanged while nothing writes a view.
+pub(crate) fn event_serial() -> u64 {
+    SERIAL.load(Relaxed)
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

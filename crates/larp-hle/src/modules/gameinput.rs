@@ -61,6 +61,19 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
+/// A device-change notification (`WM_DEVICECHANGE`) on the window thread:
+/// ask XInput about the empty slots there as well. Some XInput stacks only
+/// enumerate a pad that connected after startup from a thread with a message
+/// pump; this is also the moment a pad appears or goes away.
+#[cfg(windows)]
+pub(crate) fn window_device_changed() {
+    host::probe_on_window_thread();
+}
+
+/// A device-change notification on a non-Windows host: nothing to ask.
+#[cfg(not(windows))]
+pub(crate) fn window_device_changed() {}
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
@@ -501,6 +514,23 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// `LARP_FRAME_RING=1`: F8 copies the presented frames' ring out
+/// (`larp_gpu::ring`) and asks for the next frame on demand. The title is not
+/// given the key; without the ring the key is the title's own.
+fn ring_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    if !larp_gpu::ring::enabled() {
+        return keys;
+    }
+    const F8: u8 = 0x77;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F8);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::ring::key();
+    }
+    keys.retain(|k| k.virtual_key != F8);
+    keys
+}
+
 /// Diagnostics: F3 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -510,7 +540,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x72, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let taken = [true, larp_gpu::passrec::on() && !larp_gpu::ring::enabled()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
@@ -1038,6 +1068,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = ring_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1178,7 +1209,7 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::debug!(device = index, connected = !was, "input device: connection changed");
+            tracing::info!(device = index, connected = !was, "input device: connection changed");
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -1792,7 +1823,8 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
@@ -1819,8 +1851,73 @@ mod host {
     /// A trigger pressed past this counts as down in the edge lines.
     const TRIGGER_DOWN: u8 = 128;
 
+    /// Records `slot`'s connection and logs a change (the reason and
+    /// `XInputGetState`'s code), so a pad that goes silent after one failed
+    /// read is visible in the next run.
+    fn note_connected(slot: usize, found: bool, why: &'static str, code: u32) {
+        static EVER: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
+        if found {
+            EVER[slot].store(true, Ordering::Relaxed);
+        }
+        let was = CONNECTED[slot].swap(found, Ordering::Relaxed);
+        if was != found {
+            tracing::info!(
+                slot,
+                connected = found,
+                code = format_args!("{code:#010x}"),
+                why,
+                "host pads: slot connection changed"
+            );
+        }
+    }
+
+    /// A recheck of an empty slot: the first one per slot at startup, then one
+    /// a minute for a slot that had a pad before (a pad that went away), with
+    /// XInput's code. Empty slots 1-3 that never had a pad are not a fault and
+    /// are not repeated.
+    fn note_recheck_empty(slot: usize, code: u32) {
+        static LAST: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+        static EVER: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
+        let ever = EVER[slot].swap(true, Ordering::Relaxed);
+        let now = super::now();
+        let last = LAST[slot].load(Ordering::Relaxed);
+        if !ever || last == 0 || now.saturating_sub(last) >= 60_000_000 {
+            LAST[slot].store(now.max(1), Ordering::Relaxed);
+            tracing::info!(
+                slot,
+                code = format_args!("{code:#010x}"),
+                first = !ever,
+                "host pads: the recheck finds no pad in the slot"
+            );
+        }
+    }
+
     /// Asks XInput about every slot that had no pad when last asked.
     fn empty_slots() {
+        static PROBE: std::sync::Once = std::sync::Once::new();
+        PROBE.call_once(|| {
+            let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
+            // SAFETY: plain module queries; the import is loaded with us.
+            let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+            let mut path = [0u16; 260];
+            let len = if module.is_null() {
+                0
+            } else {
+                // SAFETY: the buffer is ours and its length is passed.
+                unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize }
+            };
+            let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+            // SAFETY: plain thread query.
+            let thread = unsafe { GetCurrentThreadId() };
+            let first: [bool; PADS] = std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed));
+            tracing::info!(
+                module = %if path.is_empty() { "not loaded".to_owned() } else { path },
+                probe = format_args!("{:#x}", XInputGetState as *const () as usize),
+                thread,
+                connected = ?first,
+                "host pads: the XInput probe and the thread that calls it"
+            );
+        });
         for (slot, connected) in CONNECTED.iter().enumerate() {
             if connected.load(Ordering::Relaxed) {
                 continue;
@@ -1828,10 +1925,31 @@ mod host {
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
             // SAFETY: room for the state.
-            let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
+            let code = unsafe { XInputGetState(slot as u32, &mut state) };
             stats::get_state(asked.elapsed(), false);
-            connected.store(found, Ordering::Relaxed);
+            let found = code == 0;
+            note_connected(slot, found, "the empty-slot recheck", code);
+            if !found {
+                note_recheck_empty(slot, code);
+            }
         }
+    }
+
+    /// A device-change notification on the window thread: ask XInput there
+    /// too (some XInput stacks only enumerate a pad that connected after
+    /// startup from a thread with a message pump), and log what it sees.
+    pub(super) fn probe_on_window_thread() {
+        let before: [bool; PADS] = std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed));
+        empty_slots();
+        let after: [bool; PADS] = std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed));
+        // SAFETY: plain thread query.
+        let thread = unsafe { GetCurrentThreadId() };
+        tracing::info!(
+            thread,
+            before = ?before,
+            after = ?after,
+            "host pads: the window's device-change probe"
+        );
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -1877,9 +1995,14 @@ mod host {
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
     fn ps_slot(slot: usize, id: u64) {
-        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
+        let was = PS_SLOT_IDS[slot].swap(id, Ordering::Relaxed);
+        if was != id {
             ACTIVITY.gone(slot);
-            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+            if id == u64::MAX {
+                tracing::info!(slot, "host pads: the PlayStation pad left the slot");
+            } else {
+                tracing::info!(slot, pad_id = id, "host pads: a PlayStation pad is in the slot");
+            }
         }
     }
 
@@ -1915,9 +2038,11 @@ mod host {
                 let mut state = XINPUT_STATE::default();
                 let asked = Instant::now();
                 // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+                let code = unsafe { XInputGetState(slot as u32, &mut state) };
+                let failed = code != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
+                    note_connected(slot, true, "a read", 0);
                     ps_slot(slot, u64::MAX);
                     note_slot_source(slot, SOURCE_XINPUT);
                     let down = u32::from(state.Gamepad.wButtons)
@@ -1927,7 +2052,7 @@ mod host {
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
                     return Some(pad);
                 }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
+                note_connected(slot, false, "a read failed", code);
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
@@ -1985,23 +2110,39 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
-            return Vec::new();
-        }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
+        let mut held: Vec<u8> = if focused() {
+            (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // `LARP_POSTED_KEYS=1` (development): the measurement harness posts
+        // Enter to the window, and `GetAsyncKeyState` never sees a posted
+        // message; report the keys the window's messages saw as held too
+        // (focus or not).
+        held.extend(
+            (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                .filter(|&vk| crate::nativekbm::posted_key_down(u32::from(vk))),
+        );
+        if held.len() > 1 {
+            held.sort_unstable();
+            held.dedup();
+        }
+        held.into_iter()
+            .map(|vk| KeyState {
+                // SAFETY: plain query.
+                scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
+                virtual_key: vk,
+                // shortcut: no characters (code point 0);
+                // the title reads scan codes and virtual keys only.
+                ..Default::default()
+            })
+            .collect()
     }
 
     /// With the native keyboard (`LARP_NATIVE_KBM=1`; otherwise the scan code

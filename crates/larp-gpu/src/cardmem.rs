@@ -46,6 +46,47 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+/// The time work on the title's threads took, for the always-on line of what a
+/// stall could be: how many calls, the nanoseconds in all of them, and the
+/// longest. The sites that keep one are the synchronous kernel work of the
+/// streaming bursts (a heap made or given back, a page committed, a host
+/// buffer made, a retired object dropped), which is where a frame that takes
+/// hundreds of milliseconds while the card is idle hides.
+pub(crate) struct Timed {
+    calls: AtomicU64,
+    ns: AtomicU64,
+    most: AtomicU64,
+}
+
+impl Timed {
+    pub(crate) const fn new() -> Self {
+        Self { calls: AtomicU64::new(0), ns: AtomicU64::new(0), most: AtomicU64::new(0) }
+    }
+
+    /// One call of the site took `ns` nanoseconds.
+    pub(crate) fn add(&self, ns: u64) {
+        self.calls.fetch_add(1, Relaxed);
+        self.ns.fetch_add(ns, Relaxed);
+        self.most.fetch_max(ns, Relaxed);
+    }
+
+    /// The calls, their nanoseconds and the longest, since the last call:
+    /// `[calls, ns, most]`.
+    pub(crate) fn take(&self) -> [u64; 3] {
+        [self.calls.swap(0, Relaxed), self.ns.swap(0, Relaxed), self.most.swap(0, Relaxed)]
+    }
+}
+
+impl Default for Timed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The time [`look`] takes at the frame's first call: the system's figures for
+/// the card's memory and the allocator's own, on a title thread.
+pub(crate) static LOOK_TIME: Timed = Timed::new();
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +206,14 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let began = Instant::now();
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    LOOK_TIME.add(began.elapsed().as_nanos() as u64);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -357,4 +400,37 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Timed;
+
+    #[test]
+    fn a_timing_sums_the_calls_keeps_the_longest_and_starts_again() {
+        let t = Timed::new();
+        assert_eq!(t.take(), [0, 0, 0]);
+        t.add(30);
+        t.add(700);
+        t.add(50);
+        assert_eq!(t.take(), [3, 780, 700]);
+        // Taken, the sums start again from zero.
+        assert_eq!(t.take(), [0, 0, 0]);
+        t.add(0);
+        assert_eq!(t.take(), [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_timing_taken_by_two_readers_cannot_count_a_call_twice() {
+        // The three figures are swapped one by one: a reader may see a call in
+        // `calls` and its nanoseconds in the other reader's `ns`. No call is
+        // counted twice (each swap empties its own figure; the counters only
+        // ever add), which is all the line needs.
+        let t = Timed::new();
+        t.add(4);
+        let one = t.take();
+        let two = t.take();
+        assert_eq!(one, [1, 4, 4]);
+        assert_eq!(two, [0, 0, 0]);
+    }
 }

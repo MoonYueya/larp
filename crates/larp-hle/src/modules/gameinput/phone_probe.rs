@@ -1,10 +1,12 @@
 //! Diagnostics only (`feature = "diagnostics"`): the phone's own sources, named.
 //!
 //! A phone opened from a stick must be told from one opened by a button or a
-//! key. The layer has no stick-to-D-pad path (nothing thresholds a left/right
-//! stick axis into buttons; the only axis-to-button step, `stick_as_dpad`,
-//! feeds `crate::settings`' own F10 menu), so the phone's triggers in the
-//! title's data are `PAD_LUP` (the pad's D-pad Up; `keymap_default.tsv`'s
+//! key. The layer has no stick-to-D-pad path in this module (nothing
+//! thresholds a left/right stick axis into buttons here); the axis-to-button
+//! steps elsewhere are `stick_as_dpad` (the layer's own F10 menu only) and the
+//! PlayStation touchpad's gameplay swipes (`touchpad`, D-pad pulses; off by
+//! default since a swipe up is the phone's button). So the phone's triggers
+//! in the title's data are `PAD_LUP` (the pad's D-pad Up; `keymap_default.tsv`'s
 //! `INPUT_PHONE`) and the keys the key table gives that input (the Up arrow
 //! by default); the mouse & keyboard's virtual pad adds its board on top.
 //!

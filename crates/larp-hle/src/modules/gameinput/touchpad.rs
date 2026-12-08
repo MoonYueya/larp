@@ -10,10 +10,14 @@
 //!
 //! Configured by `LARP_DS_TOUCHPAD`:
 //! - `0` / `off`: disable capacitive touchpad features (physical click stays `VIEW`).
-//! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only.
-//! - `on` / `1` / `auto` (default): world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
-//! - `split`: everything in `on`, plus clicking the right half of the touchpad sends `MENU` while
-//!   clicking the left half (or clicking without touch) sends `VIEW`.
+//! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only (the default).
+//! - `swipes` / `full` / `on` / `1`: `map`, plus gameplay 4-direction D-pad
+//!   swipes. Off by default: a swipe up presses the title's D-pad Up, which
+//!   is the phone's button (and a stray touch while playing on the keyboard
+//!   and mouse opened the phone); the pad's own D-pad is always there.
+//! - `split`: everything in `swipes`, plus clicking the right half of the
+//!   touchpad sends `MENU` while clicking the left half (or clicking without
+//!   touch) sends `VIEW`.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -75,8 +79,11 @@ impl TouchpadMode {
 
 pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     let Some(val) = raw.map(str::trim) else {
-        return TouchpadMode::Full;
+        return TouchpadMode::MapOnly;
     };
+    if val.is_empty() || val.eq_ignore_ascii_case("auto") || val.eq_ignore_ascii_case("map") {
+        return TouchpadMode::MapOnly;
+    }
     if val == "0"
         || val.eq_ignore_ascii_case("off")
         || val.eq_ignore_ascii_case("false")
@@ -84,12 +91,11 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     {
         return TouchpadMode::Off;
     }
-    if val.eq_ignore_ascii_case("map") {
-        return TouchpadMode::MapOnly;
-    }
     if val.eq_ignore_ascii_case("split") {
         return TouchpadMode::Split;
     }
+    // `swipes`, `full`, `on`, `1` (and anything else): the gameplay D-pad
+    // pulses are opt-in; see the module comment (D-pad Up is the phone).
     TouchpadMode::Full
 }
 
@@ -575,14 +581,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_mode_handles_all_values_and_defaults_to_full() {
-        assert_eq!(parse_mode(None), TouchpadMode::Full);
-        assert_eq!(parse_mode(Some("")), TouchpadMode::Full);
-        assert_eq!(parse_mode(Some("auto")), TouchpadMode::Full);
-        assert_eq!(parse_mode(Some("1")), TouchpadMode::Full);
+    fn parse_mode_defaults_to_the_map_only_and_the_dpad_swipes_are_opt_in() {
+        // No gameplay D-pad pulses unless asked: a swipe up is D-pad Up and
+        // D-pad Up is the phone's button.
+        assert_eq!(parse_mode(None), TouchpadMode::MapOnly);
+        assert_eq!(parse_mode(Some("")), TouchpadMode::MapOnly);
+        assert_eq!(parse_mode(Some("auto")), TouchpadMode::MapOnly);
+        assert_eq!(parse_mode(Some("map")), TouchpadMode::MapOnly);
+        for asked in ["1", "on", "full", "swipes"] {
+            assert_eq!(parse_mode(Some(asked)), TouchpadMode::Full, "{asked}");
+        }
         assert_eq!(parse_mode(Some(" 0 ")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("OFF")), TouchpadMode::Off);
-        assert_eq!(parse_mode(Some("map")), TouchpadMode::MapOnly);
         assert_eq!(parse_mode(Some("Split")), TouchpadMode::Split);
     }
 

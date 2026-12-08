@@ -305,6 +305,50 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
 }
 
+/// Writes 8-bit RGBA or BGRA rows as `path`, at full size, on the calling
+/// thread: `crate::ring`'s frames, already downsampled, are written by its
+/// dump thread from memory it holds.
+pub(crate) fn save_png_full(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+) {
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let row = &rows[y * pitch..];
+        for x in 0..width as usize {
+            let p = &row[x * 4..][..3];
+            if bgra {
+                raw.extend([p[2], p[1], p[0]]);
+            } else {
+                raw.extend_from_slice(p);
+            }
+        }
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    // Level 1: these are whole frames written at the display's rate by the
+    // ring's writer, and the speed matters more than the last third of the
+    // size (the pictures are lossless either way).
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(1));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    match std::fs::write(path, png) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+    }
+}
+
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((data.len() as u32).to_be_bytes());
     let start = png.len();

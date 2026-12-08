@@ -238,6 +238,26 @@ static SYNC_POSTED: AtomicBool = AtomicBool::new(false);
 /// thread (`wparam` 1: capture). Past `larp_gpu`'s own (`0x804c`, `0x804d`).
 const WM_LARP_MOUSE_SYNC: u32 = 0x8000 + 0x5c;
 const WM_LARP_SET_CAPTURE: u32 = 0x8000 + 0x5d;
+/// Recompute or force-show the Windows arrow for the device (`wparam` 0 =
+/// recompute, 1 = the player moved the mouse or a key).
+const WM_LARP_PAD_CURSOR: u32 = 0x8000 + 0x5e;
+/// The prompts' device changed: replay the title's controller event into
+/// Scaleform on the window's thread (`crate::prompticons::replay_device_event`).
+const WM_LARP_REPLAY_SF: u32 = 0x8000 + 0x5f;
+/// The arrow is hidden because the pad is the device (not because of capture).
+static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Hidden because of what is on screen: no UI at all, or the title's menu
+/// navigated with the pad.
+static HIDE_REASON: AtomicU8 = AtomicU8::new(HIDE_NONE);
+const HIDE_NONE: u8 = 0;
+const HIDE_NO_UI: u8 = 1;
+const HIDE_MENU_PAD: u8 = 2;
+/// Times the arrow was hidden in a title menu while the pad was the device.
+static PAD_CURSOR_MENU_PAD: AtomicU64 = AtomicU64::new(0);
+/// Times the arrow was shown for a loaded MFG Unlocker's own menu.
+static PAD_CURSOR_MFG_SHOWN: AtomicU64 = AtomicU64::new(0);
+/// Times the arrow was hidden for the pad (for the log).
+static PAD_CURSOR_HIDES: AtomicU64 = AtomicU64::new(0);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2153,6 +2173,7 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
         return;
     }
     let _ = load_config();
+    crate::nativekbm::install_key_hook();
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
@@ -2239,6 +2260,9 @@ fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
         }
     }
     crate::menucursor::refresh_arrow(hwnd);
+    // The arrow follows the device too: hidden on the pad unless this menu
+    // (or the F10 one) wants it.
+    apply_pad_cursor();
     if let Some((what, why)) = changed {
         let (showing, count, cursor) = crate::menucursor::cursor_report();
         tracing::info!(
@@ -2252,6 +2276,179 @@ fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
             "mouse: {what} for a menu ({why})"
         );
     }
+}
+
+/// Our own F10 menu: it is meant for the mouse and keeps its arrow (unchanged
+/// by the title's device, as before).
+#[cfg(windows)]
+fn f10_menu_open() -> bool {
+    crate::settings::is_open()
+}
+
+/// A menu of the title's that wants the Windows pointer (`menucursor`'s own
+/// cursor context: pause, settings, the map ...).
+#[cfg(windows)]
+fn title_menu_wants_cursor() -> bool {
+    crate::menucursor::free_reason().is_some()
+}
+
+/// Whether any UI wants the pointer at all (for a real mouse/key to bring it
+/// back at once; the device itself does not decide). A loaded MFG Unlocker
+/// has an overlay of its own (Backspace), outside the title's menus.
+#[cfg(windows)]
+fn ui_wants_cursor() -> bool {
+    f10_menu_open() || title_menu_wants_cursor() || crate::mfg::external_loaded()
+}
+
+/// Whether the arrow should show now: the title's menu wants the pointer and
+/// the keyboard and mouse are the device (a pad navigating the same menu has
+/// no pointer, console-style). Our own F10 menu keeps its arrow whatever the
+/// device, as before. A loaded MFG Unlocker has its own overlay: with the
+/// keyboard and mouse it keeps the old behaviour (the arrow shows even in
+/// play/ a cutscene), so its Backspace menu can be used. Captured, never.
+#[cfg(windows)]
+fn arrow_should_show() -> bool {
+    if CAPTURED.load(Ordering::Relaxed) {
+        return false;
+    }
+    if f10_menu_open() {
+        return true;
+    }
+    let keyboard = crate::lastinput::last_device_is_keyboard() == Some(true);
+    if crate::mfg::external_loaded() && keyboard {
+        return true;
+    }
+    title_menu_wants_cursor() && keyboard
+}
+
+/// Pins the thread's `ShowCursor` count to the state [`arrow_should_show`]
+/// says. The window's thread only (the count is per thread's input queue).
+#[cfg(windows)]
+fn apply_pad_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    let keyboard = crate::lastinput::last_device_is_keyboard() == Some(true);
+    let menu = title_menu_wants_cursor();
+    let f10 = f10_menu_open();
+    let menu_pad = menu && !f10 && !keyboard;
+    // The unlocker's own overlay, not a title menu: shown by the old rule.
+    let mfg_show = crate::mfg::external_loaded() && keyboard && !f10 && !menu;
+    // SAFETY: plain cursor calls on the window's thread.
+    unsafe {
+        if arrow_should_show() {
+            while ShowCursor(1) < 0 {}
+            HIDE_REASON.store(HIDE_NONE, Ordering::Relaxed);
+            if PAD_CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+                if mfg_show {
+                    let n = PAD_CURSOR_MFG_SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::info!(
+                        cursor_shown_for_mfg_menu = true,
+                        mfg_shows = n,
+                        "mouse: the arrow is back (MFG Unlocker loaded, the keyboard+mouse are the device)"
+                    );
+                } else {
+                    tracing::info!(cursor_shown_for_ui = true, "mouse: the arrow is back (the title's menu and the keyboard+mouse)");
+                }
+            }
+        } else if !CAPTURED.load(Ordering::Relaxed) {
+            while ShowCursor(0) >= 0 {}
+            let reason = if menu_pad { HIDE_MENU_PAD } else { HIDE_NO_UI };
+            if HIDE_REASON.swap(reason, Ordering::Relaxed) != reason {
+                let n = PAD_CURSOR_HIDES.fetch_add(1, Ordering::Relaxed) + 1;
+                if reason == HIDE_MENU_PAD {
+                    let menu = PAD_CURSOR_MENU_PAD.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::info!(
+                        cursor_hidden_menu_pad = true,
+                        hides = n,
+                        menu_pad_hides = menu,
+                        "mouse: the arrow is hidden (a title menu, the pad is the device)"
+                    );
+                } else {
+                    tracing::info!(cursor_hidden_no_ui = true, hides = n, "mouse: the arrow is hidden (no UI wants the pointer)");
+                }
+            }
+        }
+    }
+}
+
+/// The player moved the mouse or pressed a key: show the arrow only while a
+/// UI wants it (the device no longer decides visibility; in play and in a
+/// cutscene the arrow stays hidden). Captured, it stays hidden too.
+#[cfg(windows)]
+fn force_show_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    if CAPTURED.load(Ordering::Relaxed) || !ui_wants_cursor() {
+        return;
+    }
+    // SAFETY: plain cursor calls on the window's thread.
+    unsafe {
+        while ShowCursor(1) < 0 {}
+    }
+    HIDE_REASON.store(HIDE_NONE, Ordering::Relaxed);
+    if PAD_CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+        let mfg = crate::mfg::external_loaded() && !f10_menu_open() && !title_menu_wants_cursor();
+        if mfg {
+            let n = PAD_CURSOR_MFG_SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                cursor_shown_for_mfg_menu = true,
+                mfg_shows = n,
+                "mouse: the arrow is back on a real mouse move or key (MFG Unlocker loaded)"
+            );
+        } else {
+            tracing::info!(cursor_shown_for_ui = true, "mouse: the arrow is back on a real mouse move or key (a UI wants the pointer)");
+        }
+    }
+}
+
+/// Asks for the arrow update on the window's thread, by
+/// [`WM_LARP_PAD_CURSOR`] when called elsewhere.
+#[cfg(windows)]
+fn ask_pad_cursor() {
+    use windows_sys::Win32::Foundation::HWND;
+    let hwnd = WINDOW.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let owner = WINDOW_THREAD.load(Ordering::Relaxed);
+    // SAFETY: plain thread query.
+    if owner != 0 && owner != unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } {
+        // SAFETY: a plain post to the title's window.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_LARP_PAD_CURSOR, 0, 0) };
+        return;
+    }
+    apply_pad_cursor();
+}
+
+/// The prompts' device changed (`crate::lastinput`): hide the arrow on the pad,
+/// show it on the keyboard and mouse (a menu that wants it keeps it).
+#[cfg(windows)]
+pub(crate) fn pad_device_changed(_keyboard: bool) {
+    ask_pad_cursor();
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pad_device_changed(_keyboard: bool) {}
+
+/// The prompts' device changed: ask the window's thread to replay the
+/// title's controller event into Scaleform. Always a `WM_LARP_REPLAY_SF`
+/// post (never a direct call): the request can come from the mapper's
+/// listener, and the replay must run from the window's message loop, not
+/// inside an input callback.
+#[cfg(windows)]
+pub(crate) fn post_prompt_rebuild() -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    let hwnd = WINDOW.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: a plain post to the title's window.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_LARP_REPLAY_SF, 0, 0) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn post_prompt_rebuild() -> bool {
+    false
 }
 
 /// Captures (clipped, hidden) or lets go of the mouse. On the window's
@@ -2286,7 +2483,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             tracing::debug!("mouse: captured for camera look (centre-locked)");
         } else {
             ClipCursor(std::ptr::null());
-            while ShowCursor(1) < 0 {}
+            // The arrow only comes back for the keyboard and mouse (or a menu
+            // that wants it): a pad player keeps it hidden after a let-go.
+            apply_pad_cursor();
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             discard_motion();
@@ -2347,13 +2546,48 @@ pub fn handle_window_message(
     lparam: isize,
 ) -> bool {
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         // SAFETY: plain thread query.
         WINDOW_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    }
+    // A key the window's input saw: the title's own device writes its table
+    // from the same messages, but the title's UI also invents keys (Start ->
+    // Escape, the stick -> the arrows). `crate::nativekbm` asks this before
+    // forwarding a key-table change, so a key the player did not press is
+    // not sent back to the mapper as theirs. Observed only: the message goes
+    // on to the rest of this handler and the title's.
+    match message {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+            if crate::nativekbm::note_window_key(wparam as u32, true, lparam) {
+                force_show_cursor();
+            }
+        }
+        wm::WM_KEYUP | wm::WM_SYSKEYUP => {
+            if crate::nativekbm::note_window_key(wparam as u32, false, lparam) {
+                force_show_cursor();
+            }
+        }
+        _ => {}
+    }
+    // A real mouse action shows the arrow at once (the pad has it hidden).
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONUP
+            | wm::WM_MOUSEWHEEL
+    ) {
+        force_show_cursor();
     }
     match message {
         WM_LARP_MOUSE_SYNC => {
@@ -2362,6 +2596,16 @@ pub fn handle_window_message(
         }
         WM_LARP_SET_CAPTURE => {
             set_capture(hwnd, wparam != 0);
+            return true;
+        }
+        WM_LARP_PAD_CURSOR => {
+            apply_pad_cursor();
+            return true;
+        }
+        WM_LARP_REPLAY_SF => {
+            // The prompts' device changed: the title's own controller event,
+            // on the window's thread (Scaleform is not thread-safe).
+            crate::prompticons::replay_device_event();
             return true;
         }
         _ => {}
@@ -2454,8 +2698,16 @@ pub fn handle_window_message(
             set_capture(hwnd, false);
             false
         }
+        wm::WM_SETFOCUS => {
+            tracing::info!("mouse: the window has the focus again");
+            false
+        }
         wm::WM_ACTIVATEAPP if wparam == 0 => {
             crate::nativekbm::focus_lost();
+            false
+        }
+        wm::WM_ACTIVATEAPP => {
+            tracing::info!("mouse: the application is active again");
             false
         }
         wm::WM_ACTIVATE => {
@@ -2467,7 +2719,15 @@ pub fn handle_window_message(
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
                 clip_cursor_to_client_center(hwnd);
+            } else {
+                tracing::info!("mouse: the window is active again (not captured)");
             }
+            false
+        }
+        wm::WM_DEVICECHANGE => {
+            // A pad that connects after startup may only enumerate from the
+            // window's thread (with its message pump): ask XInput there too.
+            crate::modules::gameinput::window_device_changed();
             false
         }
         wm::WM_LBUTTONDOWN => {
@@ -2615,9 +2875,6 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
-                return false;
-            }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;
             let got = unsafe {
@@ -2629,24 +2886,48 @@ pub fn handle_window_message(
                     size_of::<RAWINPUTHEADER>() as u32,
                 )
             };
-            if got != u32::MAX {
-                let raw = unsafe { raw.assume_init() };
-                if raw.header.dwType == RIM_TYPEMOUSE as u32 {
-                    let m = unsafe { raw.data.mouse };
-                    if (m.usFlags & 1) == 0 {
-                        // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
-                        // `MOUSE_X/Y` of the native keyboard+mouse device (LARP_NATIVE_KBM_MOUSE=1; nothing otherwise).
-                        crate::nativekbm::add_motion(m.lLastX, m.lLastY);
+            if got == u32::MAX {
+                return false;
+            }
+            let raw = unsafe { raw.assume_init() };
+            crate::nativekbm::note_raw_seen();
+            // The keyboard's own raw reports (the title's keyboard device
+            // reads the same messages): remember what the player pressed
+            // before the title's handler writes its key table.
+            if raw.header.dwType == RIM_TYPEKEYBOARD {
+                let key = unsafe { raw.data.keyboard };
+                let vk = u32::from(key.VKey);
+                // An injected key (the title's UI or another program's
+                // SendInput) also reaches Raw Input; the low-level hook named
+                // it, so it is not the player's.
+                if !crate::nativekbm::key_was_injected(vk) {
+                    let down = key.Flags & 1 == 0;
+                    crate::nativekbm::note_raw_input_key(vk, down);
+                    if down {
+                        force_show_cursor();
                     }
+                }
+                return false;
+            }
+            if !CAPTURED.load(Ordering::Relaxed) {
+                return false;
+            }
+            if raw.header.dwType == RIM_TYPEMOUSE as u32 {
+                let m = unsafe { raw.data.mouse };
+                if (m.usFlags & 1) == 0 {
+                    // Relative motion
+                    RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
+                    RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
+                    if m.lLastX != 0 || m.lLastY != 0 {
+                        crate::vehicle::note_mouse_motion();
+                        force_show_cursor();
+                    }
+                    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+                    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                        crate::mousehook::add_motion(m.lLastX, m.lLastY);
+                    }
+                    // `MOUSE_X/Y` of the native keyboard+mouse device (LARP_NATIVE_KBM_MOUSE=1; nothing otherwise).
+                    crate::nativekbm::add_motion(m.lLastX, m.lLastY);
                 }
             }
             false
@@ -2988,6 +3269,27 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// The keyboard's movement on the virtual pad's left stick, from `keys` (the
+/// keys N5 leaves it: `pad_keys` is empty once the keys reach the title's
+/// mapper by action, so the title's own axis mapping is the only writer).
+fn key_move_axes(
+    keys: &[KeyState],
+    mb: u32,
+    move_up: &[u8],
+    move_down: &[u8],
+    move_left: &[u8],
+    move_right: &[u8],
+) -> (f32, f32) {
+    let on = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    (on(move_right) - on(move_left), on(move_up) - on(move_down))
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3018,13 +3320,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
-    };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
     };
 
     // Where the player sits, read only when a seat feature is on.
@@ -3090,8 +3385,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
-    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
+    // N5: `pad_keys` is empty once the keys reach the title's mapper by
+    // action, so the keyboard's movement does not move this pad's stick a
+    // second time (the mapper reads `KEY_W` as `PAD_LY` itself).
+    let (mut left_x, mut left_y) =
+        key_move_axes(pad_keys, mb, &cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right);
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -3107,7 +3405,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if flying {
         apply_flight_overrides(
             &cfg,
-            keys,
+            pad_keys,
             mb,
             &mut buttons,
             &mut left_trigger,
@@ -3223,6 +3521,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N5: once the keys reach the title's mapper by action, the keys the
+    /// virtual pad reads are empty (`keymap::pad_keys_off`), so `W`/`A`/`S`/
+    /// `D` no longer move its left stick as well (the mapper's `PAD_LY` /
+    /// `PAD_LX` is the only movement; the HUD's device stays the keyboard).
+    #[test]
+    fn the_virtual_pads_left_stick_moves_nothing_once_the_keys_reach_the_mapper() {
+        let keys = [ks(b'W'), ks(b'A')];
+        let (x, y) = key_move_axes(&keys, 0, &[b'W'], &[b'S'], &[b'A'], &[b'D']);
+        assert_eq!((x, y), (-1.0, 1.0));
+        // What `pad_keys_off` gives `mnk_pad`: no key for the pad.
+        let (x, y) = key_move_axes(&[], 0, &[b'W'], &[b'S'], &[b'A'], &[b'D']);
+        assert_eq!((x, y), (0.0, 0.0));
+    }
 
     /// The look channel has one device per poll: the one that moved. A held
     /// pad stick keeps it, and the mouse only takes it back by moving.

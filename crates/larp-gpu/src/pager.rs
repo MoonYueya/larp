@@ -20,13 +20,21 @@
 //! first pages, as many as its chunk's size rounded to 64 KiB (the title
 //! maps no more of a block), and a small page, at the hand-out; all of them
 //! when the block or the emptied small page goes back to the free ones
-//! (one a storage read still writes: when it leaves its rest). So what the
-//! process has committed of the arena is what is handed out, and a title
-//! or layer access to memory given back faults as it would on the console
-//! once the unmap ran, where it read whatever the next owner wrote. The
-//! layer's own reads of title memory at an address it holds from before a
-//! release go through the kernel and fail there (`crate::safecopy`). Two
-//! of its accesses come after the recording. The rectangle expansion
+//! (one a storage read still writes: when it leaves its rest). The decommit
+//! is immediate: a freed block's pages are uncommitted before the lock is
+//! let go, as the console unmaps them, so a read of a released address
+//! faults (or `crate::safecopy` fails) instead of finding the block's old
+//! bytes. (A 50 ms wait there was tried and measured: during it the pages
+//! stayed committed, and reads of a released range returned the block's
+//! bytes rather than failing, which is not the console's meaning.) What the
+//! process has committed of the arena is what is handed out; the bitmap of
+//! committed pages is checked against the system at every hand-out that
+//! skips its `VirtualAlloc` ([`State::commit`]), and one the bitmap had
+//! committed but the system had not is counted and committed again.
+//! A title or layer access to memory given back faults as it would on the
+//! console once the unmap ran. The layer's own reads of title memory at an
+//! address it holds from before a release go through the kernel and fail
+//! there (`crate::safecopy`). Two of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
 //! buffer is a piece (the pieces' line counts those reads). It reads a
@@ -90,6 +98,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -465,6 +474,39 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+/// The committed pages of `[page, page + pages)` in `bits`.
+fn committed_pages(bits: &[u64], page: u32, pages: u32) -> u32 {
+    let mut set = 0;
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        let bit = 1u64 << (p % 64);
+        if bits.get(word).is_some_and(|w| w & bit != 0) {
+            set += 1;
+        }
+    }
+    set
+}
+
+/// [`committed_pages`]'s pages are committed now.
+fn mark_committed(bits: &mut [u64], page: u32, pages: u32) {
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        if let Some(w) = bits.get_mut(word) {
+            *w |= 1u64 << (p % 64);
+        }
+    }
+}
+
+/// [`committed_pages`]'s pages are not committed now.
+fn mark_decommitted(bits: &mut [u64], page: u32, pages: u32) {
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        if let Some(w) = bits.get_mut(word) {
+            *w &= !(1u64 << (p % 64));
+        }
+    }
+}
+
 struct State {
     base: usize,
     pages: u32,
@@ -479,6 +521,10 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// The pages committed now, a bit each: a hand-out whose pages the
+    /// bitmap has needs no `VirtualAlloc`, and the bitmap is checked
+    /// against the system before that skip ([`State::commit`]).
+    committed: Vec<u64>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -519,6 +565,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            committed: vec![0; (pages as usize).div_ceil(64)],
             counted: 0,
         }
     }
@@ -545,8 +592,10 @@ impl State {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
         let written = f(base + page as usize * PAGE, PAGE << order);
+        let ns = started.elapsed().as_nanos() as u64;
         add(IN_FLIGHT_ASKS, 1);
-        add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
+        add(IN_FLIGHT_NS, ns);
+        WRITTEN_TIME.add(ns);
         written
     }
 
@@ -558,35 +607,68 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.buddy.give(page, order);
+            self.give_back(page, order, committed);
         }
+    }
+
+    /// A block whose reads are done goes back to the free ones; its pages
+    /// are decommitted at once, before the lock is let go, as the console
+    /// unmaps them: a read of a released address then faults (or
+    /// `crate::safecopy` fails) instead of finding the block's old bytes.
+    fn give_back(&mut self, page: u32, order: usize, committed: u32) {
+        self.buddy.give(page, order);
+        self.decommit(page, committed);
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
+        let began = Instant::now();
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, committed) = (&mut self.resting, &mut self.buddy, &mut self.committed);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+            |page, order, pages| {
                 buddy.give(page, order);
+                mark_decommitted(committed, page, pages);
+                Self::decommit_at(base, page, pages);
             },
         );
+        SETTLE_TIME.add(began.elapsed().as_nanos() as u64);
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones; false if the host refused. The committed bitmap is checked
+    /// against the system before a hand-out skips its `VirtualAlloc`: a page
+    /// the bitmap has but the system does not (a decommit that outran the
+    /// mark) is counted, said once, and committed again.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        let had = committed_pages(&self.committed, page, pages);
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        if had == pages && !Self::uncommitted_in(at, len) {
+            COMMIT_TIME.add(started.elapsed().as_nanos() as u64);
+            return true;
+        }
+        if had == pages {
+            STALE_COMMITTED.fetch_add(u64::from(pages), Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    "streamed memory: the committed bitmap had pages the system did not (a decommit outran its \
+                     mark); committing them again (said once; counted)"
+                );
+            }
+        }
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        COMMIT_TIME.add(ns);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -596,16 +678,44 @@ impl State {
             );
             return false;
         }
+        mark_committed(&mut self.committed, page, pages);
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        // A stale bitmap said all were committed while the system had none
+        // of them: the whole range is newly committed.
+        let missing = if had == pages { pages } else { pages - had };
+        COMMITTED.fetch_add(u64::from(missing) * PAGE as u64, Relaxed);
         true
+    }
+
+    /// Whether the system says any page of `[at, at + len)` is not committed:
+    /// the first and last pages answer for a hand-out (whose ranges the
+    /// bitmap marks whole).
+    fn uncommitted_in(at: usize, len: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let last = at + len.saturating_sub(PAGE);
+        [at, last].into_iter().any(|probe| {
+            let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+            // SAFETY: a probe inside the arena's reservation, which is ours;
+            // the query writes the whole structure.
+            let asked = unsafe {
+                VirtualQuery(
+                    probe as *const _,
+                    info.as_mut_ptr(),
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            // SAFETY: the query filled it (a failed one leaves it zeroed).
+            let state = unsafe { info.assume_init() }.State;
+            asked == 0 || state & MEM_COMMIT == 0
+        })
     }
 
     /// The `pages` committed pages from `page`, of a block that goes back
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
+    fn decommit(&mut self, page: u32, pages: u32) {
+        mark_decommitted(&mut self.committed, page, pages);
         Self::decommit_at(self.base, page, pages);
     }
 
@@ -613,11 +723,15 @@ impl State {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
+        DECOMMIT_PAGES_MOST.fetch_max(u64::from(pages), Relaxed);
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle`; the deferred
+        // ones `drain`, which `commit` cancels on a hand-out).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        DECOMMIT_TIME.add(ns);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -1052,6 +1166,30 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Pages the committed bitmap had as committed that the system did not (a
+/// decommit that outran its mark): counted, committed again, and said once.
+static STALE_COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// The time the arena's page commits, decommits and settles took on the
+/// title's threads, and the asks whether a storage read still writes a block:
+/// the synchronous work a streaming burst makes in a frame.
+static COMMIT_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static DECOMMIT_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static SETTLE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static WRITTEN_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+/// The pages of the largest decommit call since the last line.
+static DECOMMIT_PAGES_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// What these took since the last call, for the always-on line of the frame
+/// line: `[[calls, ns, most]; 4]` of the commits, the decommits, the settles
+/// and the asks, and the pages of the largest decommit call (a whole freed
+/// block before this was cut into pieces).
+pub(crate) fn take_slow() -> ([[u64; 3]; 4], u64) {
+    (
+        [COMMIT_TIME.take(), DECOMMIT_TIME.take(), SETTLE_TIME.take(), WRITTEN_TIME.take()],
+        DECOMMIT_PAGES_MOST.swap(0, Relaxed),
+    )
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1223,7 +1361,8 @@ pub(crate) fn line(frames: f64) {
          frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
-         since the start {:.1} MB; broken invariants since the start {}",
+         since the start {:.1} MB; broken invariants since the start {}; pages the committed bitmap had but the \
+         system did not since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
         c[SLOTS_CPU],
@@ -1255,6 +1394,7 @@ pub(crate) fn line(frames: f64) {
         mb(texture_pages),
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
+        STALE_COMMITTED.load(Relaxed),
     );
 }
 
@@ -1262,6 +1402,23 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn committed_page_bits_count_and_clear_across_words() {
+        let mut bits = [0u64; 3];
+        assert_eq!(committed_pages(&bits, 60, 10), 0);
+        mark_committed(&mut bits, 60, 10);
+        assert_eq!(committed_pages(&bits, 60, 10), 10);
+        assert_eq!(committed_pages(&bits, 59, 12), 10);
+        // A page outside them is not touched.
+        assert_eq!(committed_pages(&bits, 0, 60), 0);
+        mark_decommitted(&mut bits, 64, 4);
+        assert_eq!(committed_pages(&bits, 60, 10), 6);
+        // Idempotent.
+        mark_committed(&mut bits, 64, 4);
+        mark_committed(&mut bits, 64, 4);
+        assert_eq!(committed_pages(&bits, 60, 10), 10);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

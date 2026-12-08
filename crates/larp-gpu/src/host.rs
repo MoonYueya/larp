@@ -532,6 +532,88 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The copy queue's busy time, since the last line: a watcher thread times
+/// each fence signal's completion against when its work was sent. The copy
+/// queue's lists take no timestamps (under vkd3d-proton a timestamp query on
+/// them stopped the card; `crate::cardzones`), so its cost was only visible
+/// as the host queues' waits for it.
+static COPY_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the copy queue was last sent work not yet behind a fence signal: the
+/// start the watcher counts the signal's busy time from.
+static COPY_WORK_SENT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Signals for the copy-time watcher, and its wake-up.
+static COPY_BUSY_QUEUE: std::sync::Mutex<std::collections::VecDeque<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static COPY_BUSY_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The copy queue's busy nanoseconds since the last call, for the frame
+/// line: `take_copy_busy`.
+pub(crate) fn take_copy_busy() -> u64 {
+    COPY_BUSY_NS.swap(0, Ordering::Relaxed)
+}
+
+/// The copy queue was just sent work whose signal is not recorded yet
+/// ([`Host::copy_send_refs`]): the first send since the last signal is the
+/// start of its busy time.
+fn copy_busy_sent() {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let mut at = COPY_WORK_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_none() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// [`Host::signal_copies`] signalled `value`: the watcher times it from the
+/// first work sent since the last signal.
+fn copy_busy_signal(fence: &ID3D12Fence, value: u64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let sent = COPY_WORK_SENT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(std::time::Instant::now);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let fence = fence.clone();
+        let _ = std::thread::Builder::new()
+            .name("larp-copy-time".into())
+            .spawn(move || copy_busy_watch(fence));
+    });
+    COPY_BUSY_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, sent));
+    COPY_BUSY_WAKE.notify_one();
+}
+
+/// Waits for each signalled copy-queue fence value and adds the time the
+/// queue was busy with it, from the work's send or the value before's
+/// completion, whichever is later, to its completion.
+fn copy_busy_watch(fence: ID3D12Fence) {
+    // SAFETY: an event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
+    let mut last_done = std::time::Instant::now();
+    loop {
+        let (value, sent) = {
+            let mut queue = COPY_BUSY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            while queue.is_empty() {
+                queue = COPY_BUSY_WAKE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+            let Some(first) = queue.pop_front() else { continue };
+            first
+        };
+        // SAFETY: our fence and event; this thread alone waits on the event.
+        unsafe {
+            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+        let done = std::time::Instant::now();
+        let start = sent.max(last_done);
+        if done > start {
+            COPY_BUSY_NS.fetch_add(done.duration_since(start).as_nanos() as u64, Ordering::Relaxed);
+        }
+        last_done = last_done.max(done);
+    }
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -1636,6 +1718,220 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+/// The time [`bury`] spent dropping retired host objects on this thread (a
+/// batch lands when a submission lands, often during a streaming burst), by
+/// what it drops: [`RETIRED`] (with completion actions) and
+/// [`RETIRED_RELEASE`] (release only, which the reaper may take instead), and
+/// the objects in each. For the always-on line of the frame line.
+static BURY_RETIRED_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static BURY_RELEASE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static BURY_RETIRED_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_RELEASE_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What [`bury`] dropped since the last call: the retired objects and the
+/// release-only ones, each `[calls, ns, most]` with their objects.
+pub(crate) fn take_bury() -> (([u64; 3], u64), ([u64; 3], u64)) {
+    (
+        (BURY_RETIRED_TIME.take(), BURY_RETIRED_OBJECTS.swap(0, Ordering::Relaxed)),
+        (BURY_RELEASE_TIME.take(), BURY_RELEASE_OBJECTS.swap(0, Ordering::Relaxed)),
+    )
+}
+
+/// The time committed host buffers took to make on the calling thread, by
+/// where they lie: [`Host::uav_buffer`]'s in the card's memory and
+/// [`Host::shared_buffer`]'s in the PC's, and how many were made. The PC's
+/// was the one 830 ms call of a streaming burst (a committed system-memory
+/// buffer made while Windows' commit was nearly full).
+static COPY_CARD_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static COPY_PC_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static COPIES_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPIES_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`COPY_CARD_TIME`] by the pool that asked (`crate::hostmem::Pool`), and the
+/// largest buffer each asked for: the one 249 ms call of the 03:19 run was
+/// such a buffer, and only the pool and its size say which kind (a title
+/// buffer's copy, a depth twin's, a piece's, a list's scratch).
+const POOL_N: usize = crate::hostmem::POOLS.len();
+static COPY_CARD_POOL_TIME: [crate::cardmem::Timed; POOL_N] =
+    [const { crate::cardmem::Timed::new() }; POOL_N];
+static COPY_CARD_POOL_MOST: [std::sync::atomic::AtomicU64; POOL_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; POOL_N];
+
+/// A buffer placed in a heap of ours instead of committed (`crate::heaps`,
+/// `Kind::Card`), whose kernel allocation it does not need: the time it took
+/// and how many.
+static PLACED_CARD_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static PLACED_CARD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What [`Host::uav_buffer`]'s committed buffers took since the last call:
+/// the card's and the PC's, each `[calls, ns, most]` with how many were made.
+pub(crate) fn take_copies() -> (([u64; 3], u64), ([u64; 3], u64)) {
+    (
+        (COPY_CARD_TIME.take(), COPIES_CARD.swap(0, Ordering::Relaxed)),
+        (COPY_PC_TIME.take(), COPIES_PC.swap(0, Ordering::Relaxed)),
+    )
+}
+
+/// What the card-side committed buffers took since the last call, by pool:
+/// `(pool, [calls, ns, most], most bytes asked for)`.
+pub(crate) fn take_card_pools() -> Vec<(Pool, [u64; 3], u64)> {
+    crate::hostmem::POOLS
+        .iter()
+        .filter_map(|&pool| {
+            let t = COPY_CARD_POOL_TIME[pool as usize].take();
+            let most = COPY_CARD_POOL_MOST[pool as usize].swap(0, Ordering::Relaxed);
+            (t[0] > 0).then_some((pool, t, most))
+        })
+        .collect()
+}
+
+/// What card buffers placed in heaps of ours took since the last call:
+/// `[calls, ns, most]`, and how many were placed.
+pub(crate) fn take_card_placed() -> ([u64; 3], u64) {
+    (PLACED_CARD_TIME.take(), PLACED_CARD_N.swap(0, Ordering::Relaxed))
+}
+
+/// A committed card buffer of `Pool::Copies` (the title's memory copies on
+/// the card, and the hashes of their pieces) that took this long makes the
+/// pool's committed card buffers of the next [`SLOW_COPY_FOR_MS`] stay in the
+/// PC's memory instead: a 64 KiB one stalled 52.8 ms while VidMm was under
+/// pressure, and the size is not what the stall is about.
+const SLOW_COPY_NS: u64 = 8_000_000;
+const SLOW_COPY_FOR_MS: u64 = 1_000;
+/// [`Host::now_ms`] until which the pool's committed card buffers are held to
+/// the PC's memory, and how many were held since the last line.
+static COPY_SLOW_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_SLOW_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Committed card buffers of `Pool::Copies` held to the PC's memory by
+/// [`COPY_SLOW_UNTIL`] since the last call.
+pub(crate) fn take_copy_slow() -> u64 {
+    COPY_SLOW_BLOCKED.swap(0, Ordering::Relaxed)
+}
+
+/// `name`'s timing as a clause of [`slow_line`], `None` when it did not run.
+fn site_line(name: &str, [calls, ns, most]: [u64; 3], frames: f64) -> Option<String> {
+    (calls > 0).then(|| {
+        format!(
+            "{name} {:.2}/frame ({:.3} ms, {:.3} at most)",
+            calls as f64 / frames,
+            ns as f64 / 1e6 / frames,
+            most as f64 / 1e6
+        )
+    })
+}
+
+/// The always-on line of the synchronous work on the title's threads, beside
+/// the frame line every five seconds: what a frame of hundreds of
+/// milliseconds, with the card idle, can be made of. Every site is timed in
+/// every build; nothing is said when none of them did anything. A stall is a
+/// burst of one of these (a heap made or given back, a page committed, a host
+/// copy made, a retired object dropped), which the average does not show.
+fn slow_line(frames: f64) {
+    let frames = frames.max(1.0);
+    let (mips, mips_counts) = crate::mips::take_slow();
+    let (pager, decommit_pages) = crate::pager::take_slow();
+    let (place, heaps) = crate::texheap::take_slow();
+    let ((bury_retired, buried_retired), (bury_release, buried_release)) = take_bury();
+    let (_, (copies_pc, made_pc)) = take_copies();
+    let mut parts = Vec::new();
+    let copy_busy = take_copy_busy();
+    if copy_busy > 0 {
+        parts.push(format!("copy queue busy {:.2} ms/frame", copy_busy as f64 / 1e6 / frames));
+    }
+    if let Some(s) = site_line("the card's figures looked at", crate::cardmem::LOOK_TIME.take(), frames) {
+        parts.push(s);
+    }
+    if let Some(s) = site_line("host textures placed", place, frames) {
+        parts.push(format!("{s}, {heaps} of them made a heap"));
+    }
+    if let Some(s) = site_line("kept textures dropped", mips[1], frames) {
+        parts.push(format!("{s}, {:.1} MB", mips_counts[1] as f64 / 1e6));
+    }
+    if let Some(s) = site_line("empty streamed heaps given back", mips[2], frames) {
+        parts.push(format!("{s}, {} heaps", mips_counts[2]));
+    }
+    if let Some(s) = site_line("a submission's trim", mips[0], frames) {
+        parts.push(s);
+    }
+    for (i, (name, t)) in [
+        ("arena pages committed", pager[0]),
+        ("arena pages decommitted", pager[1]),
+        ("arena settled", pager[2]),
+        ("storage-read asks", pager[3]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(s) = site_line(name, t, frames) {
+            parts.push(if i == 1 {
+                format!("{s}, {decommit_pages} pages at most")
+            } else {
+                s
+            });
+        }
+    }
+    if let Some(s) = site_line("host copies made in the PC's memory", copies_pc, frames) {
+        parts.push(format!("{s}, {made_pc} made"));
+    }
+    let (placed_card, placed_card_n) = take_card_placed();
+    if let Some(s) = site_line("card buffers placed in a heap of ours", placed_card, frames) {
+        parts.push(format!("{s}, {placed_card_n} placed"));
+    }
+    let [fell_back, heaps_made] = crate::heaps::take_fallbacks();
+    if fell_back > 0 || heaps_made > 0 {
+        parts.push(format!("placed buffers: {fell_back} fell back to committed, {heaps_made} heaps made"));
+    }
+    for (pool, t, most) in take_card_pools() {
+        if let Some(s) = site_line(&format!("card buffers committed for {}", pool.name()), t, frames) {
+            parts.push(format!("{s}, {} KiB asked at most", most >> 10));
+        }
+    }
+    let held = take_copy_slow();
+    if held > 0 {
+        parts.push(format!("{held} title-memory copies kept to the PC after a slow commit"));
+    }
+    let compaction = crate::texheap::take_compaction();
+    if compaction.iter().any(|&n| n > 0) {
+        parts.push(format!(
+            "heap compaction: {} sweeps, {} textures moved, {} heaps released ({} MB), {} skipped busy",
+            compaction[0],
+            compaction[1],
+            compaction[2],
+            compaction[3] >> 20,
+            compaction[4]
+        ));
+    }
+    let close = crate::shadow::take_close_measured();
+    for (kind, name) in ["buffer objects", "taken buffers", "readbacks"].iter().enumerate() {
+        let [n, bytes, pages, changed_pages, changed, longest] = close[kind];
+        if n > 0 && bytes > 0 {
+            parts.push(format!(
+                "{name} closes (1 in 4): {n} compared, {:.1} MB, {:.1}% of the bytes changed ({} of {} pages), \
+                 longest run {} KiB",
+                bytes as f64 / 1e6,
+                100.0 * changed as f64 / bytes as f64,
+                changed_pages,
+                pages,
+                longest >> 10
+            ));
+        }
+    }
+    if let Some(s) = site_line("retired objects dropped (with completion actions)", bury_retired, frames) {
+        parts.push(format!("{s}, {buried_retired} objects"));
+    }
+    if let Some(s) = site_line("release-only objects dropped here", bury_release, frames) {
+        parts.push(format!("{s}, {buried_release} objects"));
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "work on the title's threads per frame over {frames:.0} frames (the counters of what a stall could be; \
+             every build): {}",
+            parts.join("; ")
+        );
+    }
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
@@ -1657,7 +1953,13 @@ fn bury(finished: u64) {
             done
         }
     };
-    drop(done);
+    let objects = done.len() as u64;
+    if objects > 0 {
+        let began = std::time::Instant::now();
+        drop(done);
+        BURY_RETIRED_TIME.add(began.elapsed().as_nanos() as u64);
+        BURY_RETIRED_OBJECTS.fetch_add(objects, Ordering::Relaxed);
+    }
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1698,7 +2000,11 @@ fn bury(finished: u64) {
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
+    let began = std::time::Instant::now();
+    let objects = release_done.len() as u64;
     drop(release_done);
+    BURY_RELEASE_TIME.add(began.elapsed().as_nanos() as u64);
+    BURY_RELEASE_OBJECTS.fetch_add(objects, Ordering::Relaxed);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
@@ -7969,6 +8275,7 @@ impl Host {
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                copy_busy_sent();
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -8000,6 +8307,7 @@ impl Host {
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            copy_busy_sent();
         }
     }
 
@@ -8016,6 +8324,7 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            copy_busy_signal(&self.copy_fence, value);
         }
     }
 
@@ -8699,7 +9008,22 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                // Written whole by the hash pass before the compare reads it:
+                // a piece of a heap of ours where one can be had, so a card
+                // copy with shader writes does not make one more allocation
+                // of the graphics kernel's for its hashes. The piece waits
+                // for the submissions running at its release
+                // (`crate::heaps` `Piece::release` → `host::retire`).
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::heaps::buffer(
+                    &self.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Copies,
+                    bytes,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -10293,6 +10617,19 @@ impl Host {
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
+    }
+
+    /// Runs `list`, a closed list of the copy queue's, and signals `fence`
+    /// behind it: `crate::ring`'s read-back of the frame ring, a one-shot
+    /// which touches none of the copy queue's own bookkeeping (its lists,
+    /// fence and submission numbers stay the sends' own).
+    pub(crate) fn run_copy_list(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our copy queue and the caller's fence.
+        unsafe {
+            self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.copy_queue.Signal(fence, value)?;
+        }
         Ok(())
     }
 
@@ -14326,6 +14663,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::texheap::compact_tick();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -14443,6 +14781,7 @@ impl Meter {
                 );
             }
             crate::made::log(line_frames);
+            slow_line(line_frames);
             crate::allocators::log(line_frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| {
@@ -16603,7 +16942,20 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            if let Some((before, after)) = to_present {
+            if crate::ring::enabled() {
+                // The finished picture, planes and panel alike, as the screen
+                // gets it: downsampled into the frame ring in this same list.
+                let from = to_present.map_or(state, |(before, _)| before);
+                if from != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    list.ResourceBarrier(&[transition(&back, from, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                }
+                crate::ring::record(self, list, &back, format);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            } else if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
@@ -17139,6 +17491,16 @@ impl Host {
 
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
+    ///
+    /// Committed: this is the title's memory copies, vertex data, bind
+    /// scratch and read-back buffers, the widest and hardest to prove of the
+    /// paths, and a pool of ours hands a released piece to the next
+    /// allocation at once. The title reported interpenetration with it pooled;
+    /// the kernel's committed release is the safe path here (the piece pools
+    /// stay where a retire path holds the buffer until the card is done with
+    /// it: the depth twin's, the alias's, the shadow's hashes). The one 830 ms
+    /// call this path made under commit pressure (`crate::cardmem`) is a
+    /// separate problem from its lifetime.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         crate::made::at("shared buffer", size);
@@ -17166,6 +17528,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let began = std::time::Instant::now();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -17182,15 +17545,19 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        COPY_PC_TIME.add(began.elapsed().as_nanos() as u64);
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("shared", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                COPIES_PC.fetch_add(1, Ordering::Relaxed);
+                Some((
+                    buffer.inspect(|b| {
+                        crate::hostmem::committed(pool, &heap, b);
+                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
+                        note_buffer("shared", b, size);
+                    })?,
+                    data.cast(),
+                ))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
@@ -17351,6 +17718,43 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // A copy of the title's memory that took long to commit makes the
+        // next ones stay in the PC's memory (`crate::shadow`'s `card_for`
+        // reads a `None` as "keep the copy on the host"): VidMm's stall is
+        // not the allocation's size, and one more 64 KiB commit in it can be
+        // another 50 ms of a frame.
+        if pool == Pool::Copies && now_ms() < COPY_SLOW_UNTIL.load(Ordering::Relaxed) {
+            COPY_SLOW_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let began = std::time::Instant::now();
+        // The copies between a depth plane and its twin, and between two
+        // formats of one texture's bytes (the `Textures` pool: `crate::resource`'s
+        // twin and `crate::texture`'s alias), are written whole by the copies
+        // that make them before anything reads them: a piece of a heap of ours
+        // takes no allocation of the graphics kernel's for each, where a
+        // committed one under 20 GB of process commit was the 249 ms call of a
+        // streaming burst. The piece waits for the submissions running at its
+        // release (`crate::heaps` `Piece::release` → `host::retire`), so a list
+        // that runs after the making never finds another's bytes. One larger
+        // than a heap of ours, or with no heap to make, stays committed; so
+        // does every other pool's (a title buffer's copy is read where nothing
+        // was written and must arrive zeroed).
+        if pool == Pool::Textures
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            PLACED_CARD_TIME.add(began.elapsed().as_nanos() as u64);
+            PLACED_CARD_N.fetch_add(1, Ordering::Relaxed);
+            note_buffer("placed in a heap of ours", &buffer, size);
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -17370,6 +17774,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let began = std::time::Instant::now();
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -17381,12 +17786,27 @@ impl Host {
                 &mut buffer,
             )
         };
+        let ns = began.elapsed().as_nanos() as u64;
+        COPY_CARD_TIME.add(ns);
+        COPY_CARD_POOL_TIME[pool as usize].add(ns);
+        COPY_CARD_POOL_MOST[pool as usize].fetch_max(size, Ordering::Relaxed);
+        if pool == Pool::Copies && ns >= SLOW_COPY_NS {
+            COPY_SLOW_UNTIL.store(now_ms().saturating_add(SLOW_COPY_FOR_MS), Ordering::Relaxed);
+            tracing::info!(
+                ms = ns / 1_000_000,
+                size,
+                "card memory: a committed copy of the title's memory took this long; new ones stay in the PC's memory for a second"
+            );
+        }
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                note_buffer("unordered access", b, size);
-            }),
+            Ok(()) => {
+                COPIES_CARD.fetch_add(1, Ordering::Relaxed);
+                buffer.inspect(|b| {
+                    crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                    note_buffer("unordered access", b, size);
+                })
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None

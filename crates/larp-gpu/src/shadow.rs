@@ -132,6 +132,11 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// With `LARP_CARD_TIMES`: the 64 KiB page hashes of the bytes of its
+    /// last sampled whole-object upload at a write-lock close
+    /// ([`measured_close`]), for the changed-bytes measurement. None before
+    /// the first sampled close.
+    close_hashes: Mutex<Option<Vec<u64>>>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -1689,16 +1694,33 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    // What the layer itself holds in the PC's memory, by the pools that took
+    // it: the private bytes above are the whole process's, and the title's
+    // own memory is charged to it too.
+    let account = crate::hostmem::now();
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+        "memory: process {} MB private and resident, {} MB committed; the layer's own on the PC {} MB; host copies of \
+         title memory {} alive {} MB; placed textures kept {}; snapshot buffers kept {} MB; submissions started and not \
+         finished {}; objects waiting for one to finish {}",
         crate::host::private_resident() >> 20,
+        crate::host::private_bytes() >> 20,
+        account.total(crate::hostmem::Place::Pc) >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+    );
+    tracing::info!(
+        "  the layer's own on the PC, by what holds it: {}",
+        account
+            .largest(crate::hostmem::Place::Pc)
+            .into_iter()
+            .take(8)
+            .map(|(pool, bytes)| format!("{} {} MB", pool.name(), bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -1712,6 +1734,21 @@ pub(crate) fn memory_line() {
         windows[5] >> 20,
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    tracing::info!(
+        "  the layer's own on the card, by what holds it: {} (and {} MB free in its heaps, {} MB of it in the streamed \
+         textures' {} heaps of {} MB)",
+        account
+            .largest(crate::hostmem::Place::Card)
+            .into_iter()
+            .take(8)
+            .map(|(pool, bytes)| format!("{} {} MB", pool.name(), bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", "),
+        account.free[crate::hostmem::Place::Card as usize] >> 20,
+        account.streamed_free >> 20,
+        crate::texheap::blocks().map_or(0, |blocks| blocks[0]),
+        crate::texheap::BLOCK >> 20,
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
@@ -1978,6 +2015,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            close_hashes: Mutex::new(None),
             held: Default::default(),
             slab: None,
         }
@@ -3923,6 +3961,79 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// The changed-bytes measurement of whole-object uploads at write-lock
+/// closes (`owned_upload_held`, `LARP_CARD_TIMES`), per kind (0 buffer
+/// objects, 1 taken buffers, 2 readbacks), since the last call: uploads
+/// compared, their bytes, their 64 KiB pages, the pages whose bytes differ
+/// from the copy's last sampled close, their bytes, and the longest run of
+/// changed pages (bytes). The first two are the copy line's `Object` and
+/// `Taken` bytes.
+pub(crate) static CLOSE_MEASURED: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+/// [`CLOSE_MEASURED`] since the last call.
+pub(crate) fn take_close_measured() -> [[u64; 6]; 3] {
+    CLOSE_MEASURED.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Ordering::Relaxed)))
+}
+
+/// Whether this whole-object upload is measured: `LARP_CARD_TIMES`, and one
+/// copy in four (by its id), every close of it (so a sampled close is
+/// compared with the close before it, not one four closes back). The
+/// counters say how many uploads and bytes were compared.
+fn measured_close(shadow: &Shadow, why: Upload) -> bool {
+    crate::cardzones::times() && !matches!(why, Upload::First) && shadow.id.is_multiple_of(4)
+}
+
+/// A fast 64-bit hash of one 64 KiB page (FNV-1a over its 8-byte words).
+fn page_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        h = (h ^ u64::from_le_bytes(word.try_into().unwrap_or([0; 8]))).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &byte in words.remainder() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Counts how much of a sampled whole-object upload at a close differs from
+/// the same copy's last sampled close, by 64 KiB page ([`CLOSE_MEASURED`]);
+/// the first close of a copy has nothing to compare with, and only stores
+/// its hashes.
+fn measured_upload(shadow: &Arc<Shadow>, why: Upload, bytes: &[u8]) {
+    const PAGE: usize = 64 << 10;
+    let kind = match why {
+        Upload::Readback => 2,
+        _ if shadow.uploaded.is_some() => 0,
+        _ => 1,
+    };
+    let hashes: Vec<u64> = bytes.chunks(PAGE).map(page_hash).collect();
+    let mut stored = shadow.close_hashes.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = stored.as_ref().filter(|prev| prev.len() == hashes.len()) {
+        let (mut pages, mut changed, mut longest, mut run) = (0u64, 0u64, 0u64, 0u64);
+        for (i, hash) in hashes.iter().enumerate() {
+            let from = i * PAGE;
+            let to = bytes.len().min(from + PAGE);
+            if *hash != prev[i] {
+                pages += 1;
+                changed += (to - from) as u64;
+                run += (to - from) as u64;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let c = &CLOSE_MEASURED[kind];
+        c[0].fetch_add(1, Ordering::Relaxed);
+        c[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        c[2].fetch_add(hashes.len() as u64, Ordering::Relaxed);
+        c[3].fetch_add(pages, Ordering::Relaxed);
+        c[4].fetch_add(changed, Ordering::Relaxed);
+        c[5].fetch_max(longest, Ordering::Relaxed);
+    }
+    *stored = Some(hashes);
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -3981,6 +4092,16 @@ fn owned_upload_held(
                 OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
             }
         }
+    }
+    if measured_close(shadow, why) {
+        // Read beside the upload memory (write-combined: not read there), as
+        // the diagnostics check does: the title's bytes now, hashed by 64 KiB
+        // page against the last sampled close's.
+        let mut beside = vec![0u8; len as usize];
+        if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+            beside.fill(0);
+        }
+        measured_upload(shadow, why, &beside);
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
