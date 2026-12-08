@@ -1189,9 +1189,11 @@ pub(crate) struct Reads {
 #[cfg(feature = "diagnostics")]
 static READS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// The bytes of the widest ask recorded (each build: the late fix records
-/// them too): wider ones (a view of a pool, a frame heap or the heap
-/// itself) are other lists' memory in part.
-const WIDEST: u64 = 1 << 20;
+/// them too). It was 1 MiB, sized for the check's report; the skeleton
+/// report then showed poses that come from big palette views (issue #302's
+/// 174 MB heap, element=12, and multi-MB buffers beside it), which the fix
+/// has to see. The fix's per-flip budget bounds the cost of wide ranges.
+const WIDEST: u64 = 16 << 20;
 
 /// [`WIDEST`], for the check's counts.
 #[cfg(feature = "diagnostics")]
@@ -1279,13 +1281,17 @@ impl Reads {
     /// A bind asks for `len` bytes at title address `address` of the fed
     /// heap (cut to the heap's end), by `ask`, for the program this thread
     /// binds ([`Binding`]).
+    ///
+    /// Every kind of ask is recorded, unordered views and a copy's
+    /// destination alike: the kind says how the stage binds the bytes, not
+    /// who wrote them, and the skeleton report (detached hands and legs)
+    /// read its pose's palette through a table's unordered view — refusing
+    /// those kinds here skipped exactly the ranges the fix is for. The
+    /// model makes that safe: bytes the card wrote itself are in neither
+    /// title memory nor the model, so they compare equal and are left
+    /// alone; a range is copied again only when title memory itself changed
+    /// after its copy went up.
     pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
-        use crate::askwhy::Who;
-        if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
-            #[cfg(feature = "diagnostics")]
-            READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         // The bytes the ask may read: what the title's call declares, or,
         // where no size is kept, the ask's span.
         let len = match ask.declared() {

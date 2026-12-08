@@ -171,6 +171,20 @@ fn size_of_view(address: u64) -> Option<u64> {
     sizes.as_ref()?.get(&address).copied()
 }
 
+/// `LARP_ROOT_SIZE_OFF=1`: every root view is refreshed whole, as without a
+/// size (the fallback), and the engine's declared sizes are not used. The
+/// module comment above says what a size cannot cover: a shader that reads
+/// past it sees what an earlier refresh left in the tail, and nothing here
+/// can see that ("meshes without bodies, exploded triangles" when the cut
+/// was 1 MiB). The skeleton report — a hand or a foot wrong while the body
+/// holds — is what a stale tail of a pose's palette looks like, so this is
+/// the switch that either shows it or rules it out. Diagnostic: refreshes
+/// get wider, costing time on the copy path.
+fn sizes_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("LARP_ROOT_SIZE_OFF").is_some_and(|v| v == "1"))
+}
+
 /// The title bound a root shader resource view (or, with `uav`, an
 /// unordered access view) at `address` at root parameter `slot`, on this
 /// thread. Returns the size the engine's setter of that kind stored on
@@ -181,7 +195,7 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
     if !HOOKED.load(Relaxed) {
         return None;
     }
-    let size = if uav || address == 0 {
+    let size = if uav || address == 0 || sizes_off() {
         None
     } else {
         SET.with(|set| {

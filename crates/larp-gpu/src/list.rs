@@ -1040,6 +1040,16 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
+            // A buffer has no host resource a legacy barrier can name: its
+            // transition stands for the global barrier that orders
+            // everything (`crate::barriers` `buffer_transition`), where
+            // the null unordered access barrier below ordered shader
+            // writes among themselves alone, and no read of the buffer the
+            // transition's after-state names (a vertex fetch's, an
+            // indirect argument's, a constant's) behind them at all.
+            if crate::resource::buffer_bytes(b.first).is_some() {
+                crate::barriers::buffer_transition(list, (b.second >> 32) as u32, b.last as u32);
+            }
             None
         }
         1 => Some(Barrier {
@@ -1098,10 +1108,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // A buffer's legacy transition is a global barrier already
+        // (`host_barrier`). What is left that names a buffer: an unordered
+        // access barrier naming one (kind 2), which has no host resource
+        // to name — it waits for every shader write before it.
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            b.kind == 2 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]

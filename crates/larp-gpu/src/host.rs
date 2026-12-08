@@ -12959,11 +12959,12 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // What this list has written to the copy before, first: the
+            // layer's wait before a copy on the card. A bare unordered
+            // access barrier orders shader writes among themselves alone,
+            // and nothing — no shader's read of the bytes it wrote —
+            // behind them; this copy's read of them is what it is for.
+            crate::barriers::wait(self, crate::barriers::Wait::CopyBefore);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -17919,7 +17920,7 @@ impl Host {
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            CPUPageProperty: crate::heaps::shared_cpu_page(),
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         };

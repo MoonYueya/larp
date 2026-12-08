@@ -217,6 +217,22 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// The enhanced-barrier specification requires NONE to pair with NO_ACCESS
+/// and ALL to stand alone. Widens a malformed title sync scope
+/// conservatively: ALL with any other bit stands alone as ALL, and NONE
+/// with a real access is ALL (with NO_ACCESS it stays NONE: with no access
+/// it orders nothing either way). [`side`] does a texture entry's sides;
+/// [`Read::take`] the global of a buffer entry and of a depth twin's.
+fn normalized_sync(sync: u32, access: u32) -> u32 {
+    if sync & SYNC_ALL != 0 {
+        SYNC_ALL
+    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+        SYNC_ALL
+    } else {
+        sync
+    }
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
@@ -244,15 +260,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     };
-    // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
-    // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
-        SYNC_ALL
-    } else {
-        sync
-    };
+    let sync = normalized_sync(sync, access);
     (layout, access, sync)
 }
 
@@ -808,8 +816,15 @@ impl Read {
         self.kept.push(g);
     }
 
-    /// One entry of a group: kept, dropped, or made [`FULL`].
+    /// One entry of a group: kept, dropped, or made [`FULL`]. A buffer's
+    /// entry (and a depth texture's twin's) has its sync scopes normalized
+    /// as a texture's sides are ([`side`]): NONE with a real access orders
+    /// the access it names, and ALL never shares a scope.
     fn take(&mut self, g: Global) {
+        let g = Global {
+            sync: [normalized_sync(g.sync[0], g.access[0]), normalized_sync(g.sync[1], g.access[1])],
+            access: g.access,
+        };
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
@@ -999,6 +1014,27 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+}
+
+/// A legacy buffer transition of the title's (`crate::list` `barrier`):
+/// a buffer has no host resource a legacy barrier can name (the module's
+/// opening notes), so the entry stands for the global barrier that orders
+/// everything the list has run before everything it runs after ([`FULL`]).
+/// The states it carries may name accesses no global barrier's pair takes
+/// under the textures' layout rule (a vertex buffer's next to an
+/// unordered access's), and the entry is rare (this title records none a
+/// frame), so the wide barrier is what it buys.
+pub(crate) fn buffer_transition(list: &HostList, before: u32, after: u32) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| {
+            format!("barriers: legacy buffer transition {before:#x}>{after:#x} -> one global barrier (everything)")
+        });
+        recorded(list, stats::SITE_BUFFER_LEGACY);
+        crate::passes::by(stats::SITE_BUFFER_LEGACY);
+    }
+    record(&list.list7, &[FULL], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1435,6 +1471,7 @@ pub(crate) mod stats {
     pub(crate) const SYNC_418: usize = 22;
     pub(crate) const SYNC_420: usize = 23;
     pub(crate) const SITE_CLAMP_AFTER: usize = 24;
+    pub(crate) const SITE_BUFFER_LEGACY: usize = 34;
     pub(crate) const UNORDERED_INDIRECT: usize = 25;
     pub(crate) const UNORDERED_OTHER: usize = 26;
     pub(crate) const ANY_ACCESS: usize = 27;
@@ -1444,7 +1481,7 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1612,7 +1649,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} for a legacy buffer transition; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -1622,6 +1659,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_BUFFER_LEGACY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -1666,5 +1704,42 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn a_sync_none_with_a_real_access_is_widened_to_all() {
+        // [`normalized_sync`], which [`side`] and [`Read::take`] both take:
+        // NONE with a real access orders that access, NONE with NO_ACCESS
+        // (and UNDEFINED's holding of none) orders nothing and stays NONE,
+        // a plain scope stands, and ALL stands alone.
+        assert_eq!(normalized_sync(SYNC_NONE, ACCESS_UNORDERED_ACCESS), SYNC_ALL);
+        assert_eq!(normalized_sync(SYNC_NONE, ACCESS_COMMON), SYNC_ALL);
+        assert_eq!(normalized_sync(SYNC_NONE, ACCESS_NO_ACCESS), SYNC_NONE);
+        assert_eq!(normalized_sync(SYNC_COPY, ACCESS_COPY_SOURCE), SYNC_COPY);
+        assert_eq!(normalized_sync(SYNC_ALL | SYNC_COPY, ACCESS_COMMON), SYNC_ALL);
+    }
+
+    #[test]
+    fn a_buffer_entry_with_sync_none_is_kept_as_all() {
+        // A buffer entry whose SyncBefore is NONE with a real access was
+        // dropped before the scopes were normalized ([`Read::take`]): the
+        // ordering it names was lost. It is kept now, as ALL.
+        let mut read = Read::default();
+        read.take(Global {
+            sync: [SYNC_NONE, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        });
+        assert_eq!(read.kept.len(), 1);
+        assert_eq!(read.kept[0].sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(read.kept[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]);
+
+        // NONE with NO_ACCESS still orders nothing: dropped as before.
+        let mut read = Read::default();
+        read.take(Global {
+            sync: [SYNC_NONE, SYNC_COPY],
+            access: [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE],
+        });
+        assert!(read.kept.is_empty());
+        assert_eq!(read.dropped, [1, 0]);
     }
 }

@@ -59,6 +59,27 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+/// The CPU page property of the system-memory heaps the card reads and
+/// writes (`Kind::Shared`, `Host::shared_buffer`, indirect's scratch):
+/// write-back, unless `LARP_WC_SHARED=1`. Write-combined stores go to
+/// memory at once, which is what a console's coherent memory gives the
+/// title; write-back leaves a store in the CPU's cache until it happens to
+/// be evicted, and a discrete card's read by DMA does not see it. The
+/// skeleton report (a hand bent through what it rests on, for a frame or
+/// two) is what a stale cache line of a pose's palette looks like when the
+/// title's stores are cached and the card's reads are not. Diagnostic: the
+/// card's own writes to write-combined memory are slow.
+pub(crate) fn shared_cpu_page() -> D3D12_CPU_PAGE_PROPERTY {
+    static PAGE: std::sync::OnceLock<D3D12_CPU_PAGE_PROPERTY> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        if std::env::var_os("LARP_WC_SHARED").is_some_and(|v| v == "1") {
+            D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+        } else {
+            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        }
+    })
+}
+
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
@@ -177,7 +198,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                CPUPageProperty: shared_cpu_page(),
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
