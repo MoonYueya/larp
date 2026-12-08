@@ -164,12 +164,13 @@ pub(crate) fn take_move() -> Option<Move> {
 /// default off; it goes away, or becomes the default, once the measured
 /// criterion is met: the streamed heaps' free space at a loaded scene down
 /// from 477 MB to at most 400 MB with no more than 95 heaps and no new frame
-/// over 50 ms in the five minutes after the load).
+/// over 50 ms in the five minutes after the load). The sweep gives back the
+/// heaps a streaming burst made and left almost empty: `=0` (or `off`/`false`)
+/// keeps it off for the other arm of the A/B.
 fn compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COMPACT_HEAPS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        let on = compact_on(std::env::var("LARP_COMPACT_HEAPS").ok().as_deref());
         if on {
             tracing::info!("texheap: compaction of nearly empty streamed heaps on (LARP_COMPACT_HEAPS)");
         }
@@ -177,9 +178,22 @@ fn compact_enabled() -> bool {
     })
 }
 
-/// The frames with no texture event after which a sweep may run: the title is
-/// in a load, a menu or a pause, not streaming (`crate::texevents`' serial).
-const QUIET_FRAMES: u64 = 90;
+/// [`compact_enabled`]'s reading of the switch: off with none, on only for
+/// an explicit 1, on or true.
+fn compact_on(value: Option<&str>) -> bool {
+    match value {
+        None => false,
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"),
+    }
+}
+
+/// The frames with no texture event after which a sweep may run: the title is in a load, a
+/// menu or a pause, not streaming (`crate::texevents`' serial). At 60 fps this is under half a
+/// second: a streaming burst writes texture views every few frames and never qualifies, while
+/// the pauses between bursts do (the 90 frames it was measured with were 1.5 s, and a load's
+/// own texture events came back before it). The moves it queues still wait for nothing in
+/// flight (below), so they run in the same quiet window the frames named.
+const QUIET_FRAMES: u64 = 24;
 /// The most heaps one sweep takes (each of a few textures): the copy and the
 /// slot remakes are synchronous work of the drain, at the quiet window.
 const SWEEP_HEAPS: usize = 4;
@@ -480,4 +494,20 @@ pub(crate) fn release_empty() -> u32 {
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_release_empty(allocator.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_on;
+
+    #[test]
+    fn the_compaction_is_off_unless_the_switch_asks_for_it() {
+        assert!(!compact_on(None));
+        assert!(!compact_on(Some("0")));
+        assert!(!compact_on(Some("off")));
+        assert!(!compact_on(Some("false")));
+        assert!(compact_on(Some("1")));
+        assert!(compact_on(Some("on")));
+        assert!(compact_on(Some(" true ")));
+    }
 }
