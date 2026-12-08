@@ -22,9 +22,11 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for its class's idle
+//! time ([`Class::idle_us`]) is unmapped: the positions' pool at the next submission (a burst's
+//! tail should not hold card memory after it), a structure's memory and the pieces' buffers
+//! after [`IDLE_US`] (a structure freed and another built in its place a frame later costs no
+//! queue operation).
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -76,7 +78,8 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk of a class stands with no user before it is unmapped, in
+/// microseconds, where the class has no shorter time ([`Class::idle_us`]).
 const IDLE_US: u64 = 2_000_000;
 
 /// What a buffer is for, for the counts.
@@ -112,6 +115,18 @@ impl Class {
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
+
+    /// How long a mapped chunk of it stands with no user before it is unmapped. The positions'
+    /// pool gives its chunks back at the next submission ([`send`]): a range's triangles go
+    /// when a structure's record goes, and a burst's tail is card memory nothing uses again
+    /// soon. A structure's memory and the pieces' buffers keep theirs for [`IDLE_US`]: a
+    /// structure freed and another built in its place a frame later costs no queue operation.
+    fn idle_us(self) -> u64 {
+        match self {
+            Class::Positions => 0,
+            Class::Structures | Class::Geometry => IDLE_US,
+        }
+    }
 }
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
@@ -138,13 +153,14 @@ pub(crate) struct Span {
     last: u32,
 }
 
-/// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
-/// has had no user (the time its last user went, in [`crate::host::now_us`]'s microseconds).
+/// A chunk with memory: its users, its piece, whether its mapping was sent, and when it may be
+/// unmapped (its last user's time plus its class's idle time, in [`crate::host::now_us`]'s
+/// microseconds).
 struct Chunk {
     users: u32,
     tiles: crate::heaps::Tiles,
     mapped: bool,
-    idle_at: Option<u64>,
+    due_at: Option<u64>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -359,12 +375,12 @@ impl Sparse {
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
-                k.idle_at = None;
+                k.due_at = None;
                 continue;
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, due_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -437,11 +453,12 @@ impl Drop for Span {
 
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
-/// stands idle from now.
+/// stands until its class's idle time has passed ([`Class::idle_us`]).
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    let due = now.saturating_add(entry.class.idle_us());
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -449,8 +466,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
-            k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            k.due_at = Some(due);
+            idle.push_back((due, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
@@ -470,9 +487,9 @@ struct Op {
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
-/// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
-/// back once this submission has finished (and an ended buffer with it).
+/// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk whose
+/// class's idle time has passed, and every mapped chunk of a buffer that ended, mapped to NULL,
+/// its piece going back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
@@ -504,13 +521,19 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
-                break;
+        // The idle chunks: those whose class's time has passed. A positions chunk's time is
+        // 0, so it goes at the next submission; the queue is in the order the times were
+        // taken, not the order of the times (the classes differ), so every entry is looked at.
+        let mut i = 0;
+        while i < idle.len() {
+            let (due, id, c) = idle[i];
+            if due > now {
+                i += 1;
+                continue;
             }
-            idle.pop_front();
+            idle.remove(i);
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.due_at == Some(due)) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
@@ -628,7 +651,14 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{Class, IDLE_US, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn the_positions_pool_goes_back_at_the_next_submission_the_rest_after_the_idle_time() {
+        assert_eq!(Class::Positions.idle_us(), 0);
+        assert_eq!(Class::Structures.idle_us(), IDLE_US);
+        assert_eq!(Class::Geometry.idle_us(), IDLE_US);
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {
