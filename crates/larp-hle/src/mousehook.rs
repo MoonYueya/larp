@@ -224,6 +224,17 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
+/// Whether the direct camera stands down for this poll's look: the weapon or
+/// radio wheel is open, the player steers the 360-degree Right Stick with the
+/// mouse (`right_stick_mouse`), or the pad's stick owns the look channel
+/// (`mouse::pad_owns_look`). The third is this writer's share of the same
+/// gate the emulated right stick (`mnk_pad`) and the native `MOUSE_X/Y` look
+/// (`crate::nativekbm`) take, so a held pad stick and a straggling mouse
+/// count never move the camera together.
+fn camera_stands_down(radial_wheel: bool, right_stick_mouse: bool, pad_owns_look: bool) -> bool {
+    radial_wheel || right_stick_mouse || pad_owns_look
+}
+
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the mouse look hook (mousehook)");
@@ -236,7 +247,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if camera_stands_down(cached_radial_wheel_active(), mouse::right_stick_mouse_active(), mouse::pad_owns_look()) {
         clear_motion();
         return;
     }
@@ -400,7 +411,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_camera_wanted, parse_direct_camera};
+    use super::{camera_stands_down, direct_camera_wanted, parse_direct_camera};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -415,6 +426,17 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    /// The camera stands down for the wheel, the Right-Stick mouse hold, and
+    /// the pad's stick owning the look channel (`mouse::pad_owns_look`, the
+    /// third look writer's share of the gate); nothing else.
+    #[test]
+    fn the_camera_stands_down_for_the_wheel_the_right_stick_hold_and_the_pads_look() {
+        assert!(!camera_stands_down(false, false, false));
+        assert!(camera_stands_down(true, false, false));
+        assert!(camera_stands_down(false, true, false));
+        assert!(camera_stands_down(false, false, true));
     }
 
     #[test]

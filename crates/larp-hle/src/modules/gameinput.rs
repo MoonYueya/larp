@@ -294,22 +294,55 @@ pub(crate) fn slot_source(slot: usize) -> &'static str {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+/// Per host slot, two ~0.3 s recency windows (µs; 0 = never):
+/// - `activity` — any input past its rest (a button, a stick, a trigger):
+///   `host_pad_recent` tells a real pad from the keyboard's stand-in pad's
+///   echo with it (`crate::lastinput`, `crate::prompticons`), and every pad
+///   input belongs in that window.
+/// - `claim` — what claims the keyboard's mapped path in Auto (`maps_keys`):
+///   only a button, the right stick past the look dead zone
+///   (`mouse::pad_stick_moved`, the look channel's own stick) or a trigger.
+///   The left stick walking or steering alone does not claim, so the keyboard
+///   stays mapped while the player walks or steers with the pad and the look
+///   channel's owner is arbitrated as usual (`mouse::arbitrate_look`).
+struct PadActivity {
+    activity: [AtomicU64; PADS],
+    claim: [AtomicU64; PADS],
+}
+
+/// Whether a host pad's reading claims the keyboard's mapped path this poll.
+fn pad_claims(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || mouse::pad_stick_moved(pad.right_x, pad.right_y)
+        || pad.left_trigger > 0.25
+        || pad.right_trigger > 0.25
+}
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
-
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    const fn new() -> Self {
+        Self {
+            activity: [const { AtomicU64::new(0) }; PADS],
+            claim: [const { AtomicU64::new(0) }; PADS],
         }
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if pad.pressed() {
+            self.activity[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+        if pad_claims(pad) {
+            self.claim[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.activity[slot].store(0, Ordering::Relaxed);
+        self.claim[slot].store(0, Ordering::Relaxed);
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => !self.claim.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -328,7 +361,7 @@ fn maps_keys() -> bool {
 /// pad from the stand-in pad's echo of the keyboard and mouse.
 pub(crate) fn host_pad_recent() -> bool {
     let now = now();
-    ACTIVITY.0.iter().any(|until| now < until.load(Ordering::Relaxed))
+    ACTIVITY.activity.iter().any(|until| now < until.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -352,6 +385,35 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+/// In Auto only a button, the right stick (the look channel) or a trigger
+/// claims the keyboard's mapped path. The left stick walking or steering
+/// alone keeps the keyboard mapped (`pad_claims`, the same dead zone
+/// `mouse::pad_stick_moved` takes for the look channel's owner).
+#[test]
+fn in_auto_only_a_button_the_right_stick_or_a_trigger_claims_the_keyboard() {
+    use mouse::ControlsMode::Auto;
+    let walking = PadActivity::new();
+    walking.observe(0, &PadState { left_x: 0.3, ..Default::default() }, 10);
+    assert!(walking.maps_keys(Auto, false, 11));
+    walking.observe(1, &PadState { left_y: -0.3, ..Default::default() }, 10);
+    assert!(walking.maps_keys(Auto, false, 11));
+    // A pad button claims the mapped keyboard path.
+    let pressed = PadActivity::new();
+    pressed.observe(0, &PadState { buttons: A, ..Default::default() }, 10);
+    assert!(!pressed.maps_keys(Auto, false, 11));
+    // So does the right stick, and a trigger past the same threshold.
+    let looking = PadActivity::new();
+    looking.observe(0, &PadState { right_y: 0.3, ..Default::default() }, 10);
+    assert!(!looking.maps_keys(Auto, false, 11));
+    let braking = PadActivity::new();
+    braking.observe(0, &PadState { right_trigger: 0.3, ..Default::default() }, 10);
+    assert!(!braking.maps_keys(Auto, false, 11));
+    // The window's length is unchanged: 300 ms from the last claim.
+    pressed.observe(0, &PadState { buttons: A, ..Default::default() }, 290_100);
+    assert!(!pressed.maps_keys(Auto, false, 590_000));
+    assert!(pressed.maps_keys(Auto, false, 590_100));
 }
 
 #[test]

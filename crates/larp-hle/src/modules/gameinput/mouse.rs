@@ -3098,10 +3098,6 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_SETFOCUS => {
-            tracing::info!("mouse: the window has the focus again");
-            false
-        }
         wm::WM_ACTIVATEAPP if wparam == 0 => {
             crate::nativekbm::focus_lost();
             false
@@ -3847,10 +3843,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
+    // N5: the trigger keys read `pad_keys` like every other key of the
+    // virtual pad — once the keys reach the mapper by action, a key the
+    // keymap routes (X, Z) must not also press the trigger here; the mouse
+    // buttons are unaffected (`pad_keys` holds none, and `mb` carries them).
     let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        trigger_for_seat(pad_keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(pad_keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     // N5: `pad_keys` is empty once the keys reach the title's mapper by
     // action, so the keyboard's movement does not move this pad's stick a
     // second time (the mapper reads `KEY_W` as `PAD_LY` itself).
@@ -3958,8 +3958,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     // Not while the pad's stick owns the look channel: its `rx, ry` are then
     // held at rest on purpose, and the keyboard has not moved.
+    // N5: the arrows read `pad_keys` like the rest of the virtual pad — with
+    // the keys routed by action (I, K, L are in the keymap's table), they must
+    // not deflect this stick behind the mapper's own.
     if rx == 0.0 && ry == 0.0 && !pad_owns_look() {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = ijkl_right_stick(pad_keys, flying, &cfg.flight);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -5891,9 +5894,15 @@ mod tests {
         );
         let cfg = build_bindings(&map);
 
-        // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
+        // On foot: LMB still drives RT via the hard fallback. With N5 off the
+        // trigger key X reaches this call as `keys` and drives RT too.
         assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
         assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        // N5 (`pad_keys` empty once the keys reach the mapper by action): the
+        // trigger key is the keymap's then, so the virtual pad's trigger stays
+        // off; the hard mouse button is not touched by it.
+        assert_eq!(trigger_for_seat(&[], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.left_trigger_vk, MB_RIGHT, 0x02, false, &cfg.flight), 0.0);
 
         // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
         // while unclaimed RMB still drives LT.
@@ -5903,6 +5912,7 @@ mod tests {
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
         assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[], false, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));

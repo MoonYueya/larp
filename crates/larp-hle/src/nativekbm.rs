@@ -212,8 +212,6 @@ static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static TICK_IN: AtomicBool = AtomicBool::new(false);
 /// The device is attached and our counting function is in its node.
 static ATTACHED: AtomicBool = AtomicBool::new(false);
-/// Attaching was given up (logged once).
-static GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// The device's update is ours (`LARP_NATIVE_KBM_MOUSE`).
 static UPDATE_OURS: AtomicBool = AtomicBool::new(false);
 static KBM_INDEX: AtomicU32 = AtomicU32::new(0xff);
@@ -895,9 +893,9 @@ fn slot_of(device: u8) -> Option<usize> {
 fn native_tick() {
     let base = base();
     if !ATTACHED.load(Ordering::Relaxed) {
-        if !GAVE_UP.load(Ordering::Relaxed) {
-            try_attach(base);
-        }
+        // Every tick tries again: a failed attempt is never permanent (the
+        // mapper's slots change when a pad is attached or detached).
+        try_attach(base);
     } else {
         let index = KBM_INDEX.load(Ordering::Relaxed) as u8;
         if slot_of(index).is_none() {
@@ -1074,9 +1072,47 @@ fn waiting(reason: &'static str) {
     }
 }
 
-fn give_up(why: &str) {
-    if !GAVE_UP.swap(true, Ordering::Relaxed) {
-        tracing::warn!(why, frame = larp_gpu::frame::current(), "native kbm: the keyboard+mouse device is not attached (gave up)");
+/// This attempt found no place for the keyboard+mouse device (the title's
+/// attach gave no slot, or the slot's node is not the mapper's): the next
+/// tick tries again, since the mapper's slots change when a pad is attached
+/// or detached. Logged once per reason, with a count for the repeats.
+fn give_up(why: &'static str) {
+    static LAST: Mutex<(&'static str, u64)> = Mutex::new(("", 0));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 != why {
+        *last = (why, 1);
+        tracing::warn!(why, frame = larp_gpu::frame::current(), "native kbm: the keyboard+mouse device is not attached this tick (trying again)");
+    } else {
+        last.1 += 1;
+    }
+}
+
+/// What this attempt does, decided before anything is written (unit-tested).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachDecision {
+    /// No pad in the mapper's slot 0 yet: the keyboard+mouse device waits
+    /// beside it. The next tick tries again — a pad attach or detach changes
+    /// the slots, so a wait is never permanent.
+    Wait,
+    /// The keyboard+mouse device itself is in the mapper's slot 0 (the title
+    /// attached it as the user's device with no pad, or the pad left and the
+    /// title re-slotted): its node is taken over where it stands, and the
+    /// title's attach is not called.
+    Wrap,
+    /// A pad is in slot 0 and the keyboard+mouse device is elsewhere or
+    /// nowhere: the title's attach runs, then the node is taken over.
+    Attach,
+}
+
+/// The decision, pure: `pad_in_slot0` is the device byte in the mapper's
+/// slot 0 (`0xff`: none) and `kbm_index` the keyboard+mouse device's index.
+fn attach_decision(pad_in_slot0: u8, kbm_index: u8) -> AttachDecision {
+    if pad_in_slot0 == 0xff {
+        AttachDecision::Wait
+    } else if pad_in_slot0 == kbm_index {
+        AttachDecision::Wrap
+    } else {
+        AttachDecision::Attach
     }
 }
 
@@ -1095,14 +1131,24 @@ fn try_attach(base: usize) {
         return;
     }
     let index = index as u8;
-    let pad = slot_device(0);
-    if pad == 0xff {
-        waiting("the user's pad is not in the mapper's slot 0 yet (0x2232bb0)");
-        return;
-    }
-    if pad == index {
-        give_up("the mapper's slot 0 already holds the keyboard+mouse device (no pad)");
-        return;
+    match attach_decision(slot_device(0), index) {
+        AttachDecision::Wait => {
+            waiting("the user's pad is not in the mapper's slot 0 yet (0x2232bb0)");
+            return;
+        }
+        AttachDecision::Wrap => {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    device = index,
+                    frame = larp_gpu::frame::current(),
+                    "native kbm: the mapper's slot 0 holds the keyboard+mouse device itself (no pad): its node is taken over without the title's attach"
+                );
+            }
+            // The device is in slot 0 already; the shared wrap below finds it
+            // there (`slot_of(index)` is `Some`) and no attach call is made.
+        }
+        AttachDecision::Attach => {}
     }
     let already = slot_of(index);
     if already.is_none() {
@@ -1135,7 +1181,7 @@ fn try_attach(base: usize) {
     tracing::info!(
         slot,
         device = index,
-        pad_device = pad,
+        pad_device = slot_device(0),
         attached_by = if already.is_some() { "already there" } else { "0x41c9310 (the title's attach)" },
         node = format_args!("{:#x}", PREFERRED + SLOTS + slot * SLOT_SIZE),
         device_listeners = listeners,
@@ -1891,7 +1937,26 @@ pub unsafe fn install(base: usize) {
 mod tests {
     use super::{
         forward_key_decision, key_message_is_hardware_with, key_message_is_posted, raw_residual,
+        AttachDecision, attach_decision,
     };
+
+    /// The attach decision never ends in a permanent give-up: no pad in slot 0
+    /// waits beside it and the next tick tries again; the keyboard+mouse
+    /// device in slot 0 itself is taken over without the title's attach; a pad
+    /// in slot 0 runs the title's attach.
+    #[test]
+    fn the_attach_decision_recovers_instead_of_giving_up() {
+        // The pad left the mapper's slots (a read failed, a reconnect): wait
+        // — recoverable, the pad's re-attach brings the regular path back.
+        assert_eq!(attach_decision(0xff, 0x11), AttachDecision::Wait);
+        // The title put the keyboard+mouse device itself in slot 0 (no pad):
+        // its node is taken over where it stands, no attach call.
+        assert_eq!(attach_decision(0x11, 0x11), AttachDecision::Wrap);
+        // A pad is in slot 0 and the device is nowhere: the title's attach
+        // runs, then the node is taken over.
+        assert_eq!(attach_decision(0x07, 0x11), AttachDecision::Attach);
+        assert_eq!(attach_decision(0x07, 0x07), AttachDecision::Wrap);
+    }
 
     /// A key message without a scan code is a `PostMessage`, not a key: the
     /// title's UI writes its own keys that way (the stick as the arrows, Start
