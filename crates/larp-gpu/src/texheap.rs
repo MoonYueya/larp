@@ -454,11 +454,15 @@ fn prebuild_enabled() -> bool {
     })
 }
 
-/// The free space below which a pool is asked for a pre-built block, after a placement there: a
-/// quarter of a block, so a block that is already spare (its seed leaves `BLOCK - 64 KiB` free)
-/// does not ask for another. Below it the burst's next pieces may find no room before the worker's
-/// block lands (measured: one window asked for 27 blocks, faster than a 2 MB mark could follow).
-const PREBUILD_LOW: u64 = BLOCK - BLOCK / 4;
+/// The free space below which a pool is asked for a pre-built block, after a placement there.
+///
+/// The seed takes the pool's whole free space plus a piece, so the block it makes is left with
+/// `BLOCK - free`: this mark must sit *below* half a block for that block to keep more than half.
+/// (It was set at `BLOCK - BLOCK/4` once, which is backwards: `free < 12 MiB` left the new block
+/// 4-12 MiB and the condition held again at once — one window asked 39 times and the title still
+/// made 131 blocks of its own against the off arm's 133.) Below `BLOCK/2` the new block keeps more
+/// than half a block free, and a burst's next pieces fit there.
+const PREBUILD_LOW: u64 = BLOCK / 2;
 /// The most a seed piece takes (`min(free + 64 KiB, this)`): the block it is in keeps the rest.
 const PREBUILD_SEED_MOST: u64 = BLOCK - (64 << 10);
 /// How long a pre-built block is kept with no request for its pool: the seed is released then, and
@@ -888,6 +892,20 @@ mod tests {
         // At the cap it stops (a piece has to fit a block).
         assert_eq!(prebuild_seed(u64::MAX), PREBUILD_SEED_MOST);
         assert!(PREBUILD_SEED_MOST < BLOCK);
+    }
+
+    #[test]
+    fn the_prebuild_mark_leaves_the_pool_above_it_once_the_block_is_made() {
+        // The seed takes `free + 64 KiB` out of the new block, and the pool's earlier free space is
+        // untouched: the pool is left with `BLOCK - 64 KiB` (the seed's piece is all that is gone of
+        // the new block). That must be above the mark, or the condition holds again at once.
+        for free in [0u64, 1 << 20, PREBUILD_LOW - 1] {
+            let left = free + (BLOCK - prebuild_seed(free));
+            assert_eq!(left, BLOCK - (64 << 10));
+            assert!(left > PREBUILD_LOW, "a pre-build at {free} free would leave the pool at {left}");
+        }
+        // Stated as the rule the mark has to satisfy.
+        assert!(BLOCK - (64 << 10) > PREBUILD_LOW);
     }
 
     #[test]
