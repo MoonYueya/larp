@@ -184,7 +184,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             *how = 1;
         }
         pool->GetStatistics(&after);
-        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
+        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) {
+            *how |= 8;
+            // Which pool ran out, for the layer's pre-build of the next block there (`how` bits
+            // 16-23: the pool's index plus one).
+            *how |= (pool_index + 1) << 16;
+        }
     }
     if (FAILED(hr)) return hr;
     auto placed_began = std::chrono::steady_clock::now();
@@ -345,4 +350,39 @@ extern "C" void larp_d3d12ma_probe_heap(ID3D12Device* device, UINT64 bytes, UINT
         if (heap) heap->Release();
         if (FAILED(hr)) out_ns[i] = UINT64_MAX;
     }
+}
+
+// Pre-builds one block in pool `pool` (0-2) for `crate::texheap`'s worker, on whatever thread calls
+// this (never the title's): allocates a `seed` piece, which makes a block where none has room, and
+// keeps that allocation in `*out` — an empty block is deleted by `BlockVector::Free`
+// (D3D12MemAlloc.cpp:8762-8770), so the block stays only while something is allocated in it. `made`
+// says a block was created. The caller releases the seed (`larp_d3d12ma_prebuild_release`); the
+// block it was in is then empty and `larp_d3d12ma_release_empty` gives it back while the card is
+// over target.
+extern "C" HRESULT larp_d3d12ma_prebuild(Heaps* heaps, UINT32 pool, UINT64 seed,
+                                         D3D12MA::Allocation** out, UINT32* made) {
+    *out = nullptr;
+    *made = 0;
+    if (pool > 2) return E_INVALIDARG;
+    D3D12MA::Pool* p = heaps->pools[pool];
+    if (!p) return E_FAIL;
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    info.SizeInBytes = seed;
+    info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = p;
+    in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+    D3D12MA::Statistics before = {}, after = {};
+    p->GetStatistics(&before);
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    p->GetStatistics(&after);
+    if (FAILED(hr)) return hr;
+    if (after.BlockCount > before.BlockCount) *made = 1;
+    *out = piece;
+    return S_OK;
+}
+
+extern "C" void larp_d3d12ma_prebuild_release(D3D12MA::Allocation* seed) {
+    if (seed) seed->Release();
 }

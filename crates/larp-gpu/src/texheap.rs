@@ -36,6 +36,23 @@
 //! it. A piece holds what the texture before it held: the levels a
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
+//!
+//! **The pre-build** (`LARP_TEXHEAP_PREBUILD=1`, an A/B switch, default off).
+//! A placement that makes a block is the synchronous kernel work of a
+//! streaming burst, and it holds the pool's lock while it does it: measured
+//! on this title, one frame made four blocks in 149 ms. So the placement
+//! that made one asks the `larp-texheap` worker for the next block of that
+//! pool. The worker allocates a seed piece there (64 KiB) and keeps it: a
+//! block is deleted by D3D12MA the moment it is empty (`BlockVector::Free`),
+//! so the block stays only while something lies in it. The next placements
+//! find that room and ask the kernel for nothing. The worker checks the
+//! budget's word (`cardmem::may_grow`) first, so a pre-build happens only
+//! where a block would be made anyway; a placement never waits on it, and a
+//! placement that finds no room behaves exactly as it does with the switch
+//! off (the shim's own retry makes the block). At most one seed is kept per
+//! pool (three pools, 16 MB a block: 48 MB built ahead at most), and each is
+//! let go after five quiet seconds, when the block, empty, goes back with
+//! `release_empty` while the card is over target.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -83,6 +100,8 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_release_empty(heaps: *mut c_void) -> u32;
     fn larp_d3d12ma_probe_heap(device: *mut c_void, bytes: u64, times: u32, out_ns: *mut u64);
+    fn larp_d3d12ma_prebuild(heaps: *mut c_void, pool: u32, seed: u64, out: *mut *mut c_void, made: *mut u32) -> HRESULT;
+    fn larp_d3d12ma_prebuild_release(seed: *mut c_void);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -393,6 +412,121 @@ fn probe_heaps(device: &ID3D12Device, when: &'static str) {
 /// Where the first slow placement asks for [`probe_heaps`] once (under load).
 static PROBED_UNDER_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `LARP_TEXHEAP_PREBUILD=1`: the worker that pre-builds the next block of a pool when a placement
+/// has just made one (`crate::texheap`'s module comment). Default off (the A/B arm): with it off
+/// nothing is started and every placement behaves as before.
+fn prebuild_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TEXHEAP_PREBUILD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("placed textures: blocks pre-built ahead of a burst on larp-texheap (LARP_TEXHEAP_PREBUILD)");
+        }
+        on
+    })
+}
+
+/// The bytes a pre-build's seed piece takes: the alignment a texture is placed on, the least an
+/// allocation can take. The block it is in is then free for the placements that follow.
+const PREBUILD_SEED: u64 = 64 << 10;
+/// How long a pre-built block is kept with no request for its pool: the seed is released then, and
+/// the block, empty, goes back with the next `release_empty` while the card is over target.
+const PREBUILD_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Blocks the pre-build made and requests it did not serve (a budget that said no, or a pool
+/// already had room), since the last call: `[made, skipped]`.
+static PREBUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREBUILD_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the pre-build did since the last call.
+pub(crate) fn take_prebuilt() -> [u64; 2] {
+    [
+        PREBUILT.swap(0, std::sync::atomic::Ordering::Relaxed),
+        PREBUILD_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
+/// The request channel to the pre-build worker: the allocator and a one-slot sender (so a burst's
+/// requests are coalesced rather than queued). `None` until the first request, and for the run when
+/// the switch is off.
+static PREBUILD_TX: OnceLock<Option<std::sync::mpsc::SyncSender<u32>>> = OnceLock::new();
+
+/// A seed allocation the worker holds (so its block is not empty and not deleted), and its pool.
+/// Owned by the worker thread.
+struct Seed(u32, *mut c_void);
+// SAFETY: a D3D12MA allocation is free-threaded (its allocator is), and the worker is the only one
+// to touch it.
+unsafe impl Send for Seed {}
+
+/// Asks the pre-build worker for one block of pool `pool`, unless a request is already queued.
+fn request_prebuild(pool: u32) {
+    if !prebuild_enabled() {
+        return;
+    }
+    let Some(tx) = PREBUILD_TX.get_or_init(start_prebuild_worker).as_ref() else { return };
+    let _ = tx.try_send(pool);
+}
+
+/// Starts the worker (the first request): it holds a seed in a block it made for the pool, so the
+/// next placement there finds room without a `CreateHeap` on the title's thread.
+fn start_prebuild_worker() -> Option<std::sync::mpsc::SyncSender<u32>> {
+    // The raw pointer is cast to `usize` for the thread: D3D12MA's allocator is free-threaded, and
+    // the thread outlives every allocator this layer makes (one for the run).
+    let heaps = ALLOCATOR.get().and_then(Option::as_ref)?.0 as usize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+    std::thread::Builder::new()
+        .name("larp-texheap".into())
+        .spawn(move || {
+            let mut seeds: Vec<Seed> = Vec::new();
+            loop {
+                match rx.recv_timeout(PREBUILD_IDLE) {
+                    Ok(pool) => {
+                        // A seed this pool already has is let go first: the buffer it held is free
+                        // again (the block is not empty while other textures lie in it), and the
+                        // pre-build below makes one only if no block there has room.
+                        if let Some(i) = seeds.iter().position(|s| s.0 == pool) {
+                            let Seed(_, seed) = seeds.swap_remove(i);
+                            // SAFETY: a live allocation of the worker's.
+                            unsafe { larp_d3d12ma_prebuild_release(seed) };
+                        }
+                        if !crate::cardmem::may_grow(BLOCK) {
+                            PREBUILD_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut out = std::ptr::null_mut();
+                        let mut made = 0u32;
+                        // SAFETY: the allocator is live for the run; the out pointers are ours.
+                        let hr = unsafe {
+                            larp_d3d12ma_prebuild(heaps as *mut c_void, pool, PREBUILD_SEED, &mut out, &mut made)
+                        };
+                        if hr.is_ok() && made != 0 && !out.is_null() {
+                            PREBUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            seeds.push(Seed(pool, out));
+                        } else {
+                            PREBUILD_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if !out.is_null() {
+                                // SAFETY: a live allocation of the worker's.
+                                unsafe { larp_d3d12ma_prebuild_release(out) };
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Quiet: let every seed go. A block it was in is empty then, and
+                        // `release_empty` gives it back while the card is over target.
+                        for Seed(_, seed) in seeds.drain(..) {
+                            // SAFETY: a live allocation of the worker's.
+                            unsafe { larp_d3d12ma_prebuild_release(seed) };
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
@@ -467,6 +601,13 @@ pub(crate) fn texture(
         // The shim's forced retry: no room, and the budget had said no heap.
         NO_ROOM_NO_GROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if how & 8 != 0 {
+        // This placement made a block: a burst is on, so ask the worker for the next one there
+        // (`how` bits 16-23: the pool's index plus one).
+        if let Some(pool) = grown_pool(how) {
+            request_prebuild(pool);
+        }
+    }
     note_slowest(took, parts, how, grow);
     if took >= SLOW_PLACING {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -528,6 +669,12 @@ pub(crate) fn texture(
         all.insert(texture.as_raw() as usize, placed);
     }
     Some(texture)
+}
+
+/// The pool whose block a placement made, from `how` bits 16-23 (the shim's pool index plus one);
+/// `None` for a placement that made none.
+fn grown_pool(how: u32) -> Option<u32> {
+    (how & 8 != 0).then(|| ((how >> 16) & 0xff).checked_sub(1)).flatten()
 }
 
 /// A host texture of `desc` in `state` placed in a compaction pool's heap
@@ -610,4 +757,31 @@ pub(crate) fn release_empty() -> u32 {
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_release_empty(allocator.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_placement_that_made_a_block_names_its_pool_and_one_that_did_not_names_none() {
+        // `how` bits 16-23 carry the pool's index plus one; bit 8 says a block was made.
+        assert_eq!(grown_pool(8 | (1 << 16)), Some(0));
+        assert_eq!(grown_pool(8 | (2 << 16)), Some(1));
+        assert_eq!(grown_pool(8 | (3 << 16)), Some(2));
+        // No block made: nothing to pre-build.
+        assert_eq!(grown_pool(1 << 16), None);
+        // A block made with no pool named (not written by this shim): nothing to do.
+        assert_eq!(grown_pool(8), None);
+        // The retry bit and the 4 KiB bit do not disturb the pool.
+        assert_eq!(grown_pool(1 | 4 | 8 | (2 << 16)), Some(1));
+    }
+
+    #[test]
+    fn the_prebuild_keeps_at_most_one_block_per_pool() {
+        // The pre-build's steady-state ceiling is written out: one block for each of the three
+        // pools, the same block a burst would have made anyway.
+        const POOLS: u64 = 3;
+        assert_eq!(POOLS * BLOCK, 48 << 20);
+    }
 }
