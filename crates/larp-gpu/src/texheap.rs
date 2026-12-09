@@ -42,7 +42,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -80,6 +82,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_release_empty(heaps: *mut c_void) -> u32;
+    fn larp_d3d12ma_probe_heap(device: *mut c_void, bytes: u64, times: u32, out_ns: *mut u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -363,6 +366,33 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// Probe only: measures `CreateHeap` of a few block sizes on a worker thread
+/// (not the title's), so one run says whether a smaller block is cheaper and
+/// whether the call is as slow off the title's thread. Each heap is released
+/// at once; nothing stays on the card.
+fn probe_heaps(device: &ID3D12Device, when: &'static str) {
+    let device = device.clone();
+    let _ = std::thread::Builder::new().name("larp-heapprobe".into()).spawn(move || {
+        for bytes in [2u64 << 20, 4 << 20, 16 << 20] {
+            let mut out = [0u64; 3];
+            // SAFETY: the device is live for the thread (a COM reference of
+            // its own); the out array is ours.
+            unsafe { larp_d3d12ma_probe_heap(device.as_raw(), bytes, 3, out.as_mut_ptr()) };
+            tracing::info!(
+                mb = bytes >> 20,
+                when,
+                first_ms = out[0] as f64 / 1e6,
+                second_ms = out[1] as f64 / 1e6,
+                third_ms = out[2] as f64 / 1e6,
+                "probe: CreateHeap of a block on a worker thread"
+            );
+        }
+    });
+}
+
+/// Where the first slow placement asks for [`probe_heaps`] once (under load).
+static PROBED_UNDER_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
@@ -384,6 +414,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                          layer's pools, a heap made while the card's budget allows",
                         BLOCK >> 20
                     );
+                    probe_heaps(&host.device, "at the allocator's making");
                     Some(allocator)
                 }
                 Err(e) => {
@@ -461,6 +492,9 @@ pub(crate) fn texture(
                 last_frame_ms,
                 "placed textures: a placement took long (said 64 times at most)"
             );
+            if !PROBED_UNDER_LOAD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                probe_heaps(&host.device, "under load, after a slow placement");
+            }
         }
     }
     if made.is_err() || texture.is_null() {

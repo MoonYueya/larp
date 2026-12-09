@@ -266,8 +266,7 @@ extern "C" HRESULT larp_d3d12ma_texture_compact(Heaps* heaps, ID3D12Device* devi
     return place(heaps, device, &desc, &whole, false, TRUE, state, TRUE, texture, how, nullptr);
 }
 
-// Where a placed texture lies: its heap (a block of a pool, or its own), its size in it, the pool
-// {0,1,2}, and whether it is in a compaction pool. `crate::texheap`'s sweep over nearly empty heaps.
+// Where a placed texture lies: its heap (a block of a pool, or its own), its size in it, the pool// {0,1,2}, and whether it is in a compaction pool. `crate::texheap`'s sweep over nearly empty heaps.
 extern "C" HRESULT larp_d3d12ma_texture_info(ID3D12Resource* texture, void** heap, UINT64* size,
                                              UINT32* pool, UINT32* compact) {
     *heap = nullptr;
@@ -326,4 +325,24 @@ extern "C" UINT32 larp_d3d12ma_release_empty(Heaps* heaps) {
             if (pool) released += pool->ReleaseEmptyHeaps();
     }
     return released;
+}
+
+// Probe only (no allocation policy here): how long a bare `CreateHeap` of `bytes` takes on the
+// calling thread, `times` times, in nanoseconds (`UINT64_MAX` where one failed). Each heap is
+// released at once, so nothing stays on the card. It answers two questions with one run: whether a
+// smaller block is cheaper (2 MiB against 16 MiB), and whether the same call is as slow on a thread
+// that is not the title's.
+extern "C" void larp_d3d12ma_probe_heap(ID3D12Device* device, UINT64 bytes, UINT32 times, UINT64* out_ns) {
+    for (UINT32 i = 0; i < times; ++i) {
+        D3D12_HEAP_DESC desc = {};
+        desc.SizeInBytes = bytes;
+        desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        ID3D12Heap* heap = nullptr;
+        auto began = std::chrono::steady_clock::now();
+        HRESULT hr = device->CreateHeap(&desc, IID_PPV_ARGS(&heap));
+        out_ns[i] = ns_since(began);
+        if (heap) heap->Release();
+        if (FAILED(hr)) out_ns[i] = UINT64_MAX;
+    }
 }
