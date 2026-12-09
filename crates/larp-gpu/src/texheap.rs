@@ -52,11 +52,11 @@
 //! use sits between the two), so a pre-build happens only where a block would
 //! be made anyway; a placement never waits on it, and a placement that finds
 //! no room behaves exactly as it does with the switch off (the shim's own
-//! retry makes the block). At most one seed is kept per pool (three pools,
-//! 16 MB a block, the seed 2 MB: at most 6 MB of seed, and a block made only
-//! where one was needed), and each is let go after five quiet seconds, when
-//! the block, empty, goes back with `release_empty` while the card is over
-//! target.
+//! retry makes the block). The seed takes the pool's whole free space plus a
+//! 64 KiB piece, so no block there can hold it: the block is made, and it
+//! keeps the rest for the burst. At most one seed is kept per pool (three
+//! pools), and each is let go after five quiet seconds, when the block,
+//! empty, goes back with `release_empty` while the card is over target.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -432,15 +432,24 @@ fn prebuild_enabled() -> bool {
     })
 }
 
-/// The bytes a pre-build's seed piece takes. It is larger than [`PREBUILD_LOW`], so a pool with
-/// less than that free cannot take it from a block there and a block is made — which is the point.
-const PREBUILD_SEED: u64 = 2 << 20;
 /// The free space below which a pool is asked for a pre-built block, after a placement there: less
-/// than this and the next piece of any size may find no room.
-const PREBUILD_LOW: u64 = 2 << 20;
+/// than half a block and the burst's next pieces may find no room before the worker's block lands
+/// (measured: one window asked for 27 blocks, faster than a 2 MB low-water mark could follow).
+const PREBUILD_LOW: u64 = BLOCK / 2;
+/// The most a seed piece takes (`min(free + 64 KiB, this)`): the block it is in keeps the rest.
+const PREBUILD_SEED_MOST: u64 = BLOCK - (64 << 10);
 /// How long a pre-built block is kept with no request for its pool: the seed is released then, and
 /// the block, empty, goes back with the next `release_empty` while the card is over target.
 const PREBUILD_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the worker's block creations took since the last call, and the longest: `[calls, ns,
+/// most]`. It says whether the worker itself ever waits on a pool's lock (the title's thread does).
+static PREBUILD_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+
+/// What the pre-build's own block creations took since the last call.
+pub(crate) fn take_prebuild_time() -> [u64; 3] {
+    PREBUILD_TIME.take()
+}
 
 /// Blocks the pre-build made and requests it did not serve (a budget that said no, or a pool
 /// already had room), since the last call: `[made, skipped]`.
@@ -505,15 +514,22 @@ fn start_prebuild_worker() -> Option<std::sync::mpsc::SyncSender<u32>> {
                         }
                         // The pool has less than a seed's worth free: build the next block now.
                         // The new seed is taken *before* the old one is let go: releasing first
-                        // would free its 2 MB and let the new seed land in the same block
+                        // would free its bytes and let the new seed land in the same block
                         // (`made` false), which is exactly the "worker arrived late" case this
                         // trigger exists to avoid.
+                        //
+                        // Its size is one byte more than the pool's whole free space (at least a
+                        // 64 KiB piece): no block can take it, so a block is made, and the block
+                        // keeps `BLOCK - seed` free for the placements of the burst.
+                        let seed = prebuild_seed(free);
                         let mut out = std::ptr::null_mut();
                         let mut made = 0u32;
+                        let began = std::time::Instant::now();
                         // SAFETY: the allocator is live for the run; the out pointers are ours.
                         let hr = unsafe {
-                            larp_d3d12ma_prebuild(heaps as *mut c_void, pool, PREBUILD_SEED, &mut out, &mut made)
+                            larp_d3d12ma_prebuild(heaps as *mut c_void, pool, seed, &mut out, &mut made)
                         };
+                        PREBUILD_TIME.add(began.elapsed().as_nanos() as u64);
                         if hr.is_ok() && made != 0 && !out.is_null() {
                             if let Some(i) = seeds.iter().position(|s| s.0 == pool) {
                                 let Seed(_, old) = seeds.swap_remove(i);
@@ -692,6 +708,12 @@ pub(crate) fn texture(
     Some(texture)
 }
 
+/// The seed a pre-build takes in a pool with `free` bytes free: one 64 KiB piece more than that, so
+/// no block there can take it and a block is made; capped where even that would not fit.
+fn prebuild_seed(free: u64) -> u64 {
+    free.saturating_add(64 << 10).min(PREBUILD_SEED_MOST)
+}
+
 /// The pool a placement took its piece from, from `how` bits 16-23 (the shim's pool index plus
 /// one); `None` for a texture that got a heap of its own.
 fn used_pool(how: u32) -> Option<u32> {
@@ -806,6 +828,20 @@ mod tests {
         assert_eq!(used_pool(2), None);
         // No bits at all: none.
         assert_eq!(used_pool(0), None);
+    }
+
+    #[test]
+    fn a_pre_builds_seed_is_more_than_the_pools_free_space_so_a_block_is_made() {
+        // While any free space is short of the cap, the seed is one 64 KiB piece
+        // more than it: no block can take it, so a block is made for the burst.
+        for free in [0u64, 1, 64 << 10, 2 << 20, PREBUILD_LOW - 1] {
+            let seed = prebuild_seed(free);
+            assert!(seed > free, "seed {seed} must not fit in {free} free");
+            assert_eq!(seed, free + (64 << 10));
+        }
+        // At the cap it stops (a piece has to fit a block).
+        assert_eq!(prebuild_seed(u64::MAX), PREBUILD_SEED_MOST);
+        assert!(PREBUILD_SEED_MOST < BLOCK);
     }
 
     #[test]
