@@ -58,6 +58,7 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        parts: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_texture_compact(
         heaps: *mut c_void,
@@ -103,6 +104,34 @@ static HEAPS_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// of them made a heap.
 pub(crate) fn take_slow() -> ([u64; 3], u64) {
     (PLACE_TIME.take(), HEAPS_GROWN.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A placement this long says its own line (the first 64): what it was of,
+/// and on which thread and frame.
+const SLOW_PLACING: u64 = 10_000_000;
+
+/// What the longest placement of the last line took, and how it went: the
+/// nanoseconds of the device's size answers, of the allocator's
+/// `AllocateMemory` (a heap made included) and of the placed texture's
+/// making, then `[ns, size ns, alloc ns, placed ns, made a heap, how, grow]`.
+/// Written by whichever placement takes longest; cleared by [`take_slow`].
+static SLOWEST: std::sync::Mutex<Option<[u64; 7]>> = std::sync::Mutex::new(None);
+
+/// The longest placement of the last line, if there was one: `[ns, size ns,
+/// alloc ns, placed ns, made a heap, how, grow]`.
+pub(crate) fn take_slowest() -> Option<[u64; 7]> {
+    SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// A placement of `ns` nanoseconds, of which `parts` (the size answers, the
+/// allocation, the placed texture's making), `how` and `grow` as
+/// `larp_d3d12ma_texture`'s: kept when it took longer than the last one kept.
+fn note_slowest(ns: u64, parts: [u64; 3], how: u32, grow: bool) {
+    let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if slowest.is_some_and(|[most, ..]| most >= ns) {
+        return;
+    }
+    *slowest = Some([ns, parts[0], parts[1], parts[2], u64::from(how & 8 != 0), u64::from(how), u64::from(grow)]);
 }
 
 /// Where each placed texture the layer owns lies: the heap of its piece (a
@@ -347,6 +376,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let mut parts = [0u64; 3];
     let grow = crate::cardmem::may_grow(BLOCK);
     let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -362,11 +392,40 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            parts.as_mut_ptr(),
         )
     };
-    PLACE_TIME.add(began.elapsed().as_nanos() as u64);
+    let took = began.elapsed().as_nanos() as u64;
+    PLACE_TIME.add(took);
     if made.is_ok() && how & 8 != 0 {
         HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    note_slowest(took, parts, how, grow);
+    if took >= SLOW_PLACING {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            // Where in its frame the placement happened, and how the frame
+            // before looked: a placement that is the frame's long part shows
+            // as an origin far behind now, the one before as its own.
+            let (in_frame_ms, last_frame_ms) = match crate::frame::origins() {
+                Some([this, last, _]) => {
+                    let now = crate::frame::origin_now_ns().unwrap_or(this);
+                    (Some(now.saturating_sub(this) as f64 / 1e6), (this != 0).then(|| (this.saturating_sub(last)) as f64 / 1e6))
+                }
+                None => (None, None),
+            };
+            tracing::info!(
+                ms = took as f64 / 1e6,
+                size = bytes,
+                how,
+                grow,
+                frame = crate::frame::current(),
+                thread = ?std::thread::current().name(),
+                in_frame_ms,
+                last_frame_ms,
+                "placed textures: a placement took long (said 64 times at most)"
+            );
+        }
     }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
