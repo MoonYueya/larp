@@ -1,3 +1,28 @@
+> **这个仓库是 [MoonYueya](https://github.com/MoonYueya) 的个人 fork，不是上游。**
+> 上游是 [larpcity/larp](https://github.com/larpcity/larp)。
+>
+> **下载**：只用 [Releases](../../releases/latest) 里的 `larp-*.exe`，不要用这里源码自行构建的产物。
+>
+> **最新构建**：[`release-20261209-bindbudget`](../../releases/tag/release-20261209-bindbudget)
+> （commit `016c360`，SHA-256 `1B27F396282B6EFEF4A1D4BF28C855E815DBD1D573C1D49103F206AD8BF21595`）。
+>
+> **这个 fork 相对上游改了什么**
+>
+> - 修复 256 字节 indirect budget 每次走 `CreateCommittedResource` 造成的提交尖峰：
+>   PC 侧单次 85.5 → 0.93 ms，`card buffers committed for 绑定暂存/表` 归零。
+> - 移除 `host.rs::uav_buffer` 的 copy-slow 回退（陈旧拷贝会导致角色/车辆穿模）。
+> - 修复 DLSS 帧生成 pacer 的 `catch_up`（一个刷新周期两帧 → 撕裂与顿挫）。
+> - 长耗时对象释放移出标题线程，纹理建堆按帧限流。
+>
+> **已知限制**
+>
+> - 重场景（4,000+ draws）仍是 GPU 瓶颈，44 ms/帧，到不了 30fps；
+>   兼容层自身 GPU 开销约 8.5 ms/帧，其中 DLSS 2.9 ms 是 4K 必要开销。
+> - 无边框全屏下按 Win 键切出会产生数秒的假「长帧」，测性能时不要切出。
+> - 系统 commit 接近上限时会暂停管线保留，可能造成细节闪烁；加大页面文件或关闭后台程序可缓解。
+>
+> 下面是上游 LarpCity 的原始 README。
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
