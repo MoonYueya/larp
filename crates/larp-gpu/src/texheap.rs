@@ -110,10 +110,11 @@ unsafe extern "C" {
     fn larp_d3d12ma_heap_times(out: *mut u64);
 }
 
-/// What the kernel's `CreateHeap` and a heap's release took since the last call:
-/// `[create_ns, create_n, create_most, free_ns, free_n, free_most]`.
-pub(crate) fn take_heap_times() -> [u64; 6] {
-    let mut out = [0u64; 6];
+/// What the kernel's `CreateHeap` and a heap's release took since the last call, and `Free`'s own
+/// budget query apart from the release: `[create_ns, create_n, create_most, free_ns, free_n,
+/// free_most, free_call_ns, free_call_n, free_call_most, budget_ns, budget_n, budget_most]`.
+pub(crate) fn take_heap_times() -> [u64; 12] {
+    let mut out = [0u64; 12];
     // SAFETY: the D3D12MA file's out pointer is ours.
     unsafe { larp_d3d12ma_heap_times(out.as_mut_ptr()) };
     out
@@ -453,10 +454,11 @@ fn prebuild_enabled() -> bool {
     })
 }
 
-/// The free space below which a pool is asked for a pre-built block, after a placement there: less
-/// than half a block and the burst's next pieces may find no room before the worker's block lands
-/// (measured: one window asked for 27 blocks, faster than a 2 MB low-water mark could follow).
-const PREBUILD_LOW: u64 = BLOCK / 2;
+/// The free space below which a pool is asked for a pre-built block, after a placement there: a
+/// quarter of a block, so a block that is already spare (its seed leaves `BLOCK - 64 KiB` free)
+/// does not ask for another. Below it the burst's next pieces may find no room before the worker's
+/// block lands (measured: one window asked for 27 blocks, faster than a 2 MB mark could follow).
+const PREBUILD_LOW: u64 = BLOCK - BLOCK / 4;
 /// The most a seed piece takes (`min(free + 64 KiB, this)`): the block it is in keeps the rest.
 const PREBUILD_SEED_MOST: u64 = BLOCK - (64 << 10);
 /// How long a pre-built block is kept with no request for its pool: the seed is released then, and

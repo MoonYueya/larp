@@ -2036,15 +2036,20 @@ fn slow_line(frames: f64) {
         }
     }
     let heap_times = crate::texheap::take_heap_times();
-    if heap_times[0] + heap_times[3] > 0 {
+    if heap_times[0] + heap_times[3] + heap_times[6] > 0 {
         parts.push(format!(
-            "heaps made {:.2}/frame ({} ms in all, {} at most), released {:.2}/frame ({} ms in all, {} at most)",
+            "heaps made {:.2}/frame ({} ms in all, {} at most), released {:.2}/frame ({} ms in all, {} at most); a \
+             free {:.2}/frame ({} ms in all, {} at most), the budget query in it {} ms at most",
             heap_times[1] as f64 / frames,
             heap_times[0] as f64 / 1e6,
             heap_times[2] as f64 / 1e6,
             heap_times[4] as f64 / frames,
             heap_times[3] as f64 / 1e6,
-            heap_times[5] as f64 / 1e6
+            heap_times[5] as f64 / 1e6,
+            heap_times[7] as f64 / frames,
+            heap_times[6] as f64 / 1e6,
+            heap_times[8] as f64 / 1e6,
+            heap_times[11] as f64 / 1e6
         ));
     }
     if let Some(s) = site_line("kept textures dropped", mips[1], frames) {

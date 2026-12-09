@@ -38,6 +38,11 @@
 // are both made of these; timed here rather than guessed from the callers.
 static std::atomic<UINT64> g_larpHeapCreateNs{0}, g_larpHeapCreateN{0}, g_larpHeapCreateMost{0};
 static std::atomic<UINT64> g_larpHeapFreeNs{0}, g_larpHeapFreeN{0}, g_larpHeapFreeMost{0};
+// `BlockVector::Free` apart from the heap's release: the budget query it makes every time (a DXGI
+// call every 30 operations), and the whole call. A texture's Release of 1.8 s that is not in
+// `~MemoryBlock` has to be in one of these two.
+static std::atomic<UINT64> g_larpFreeNs{0}, g_larpFreeN{0}, g_larpFreeMost{0};
+static std::atomic<UINT64> g_larpFreeBudgetNs{0}, g_larpFreeBudgetN{0}, g_larpFreeBudgetMost{0};
 
 static void larp_note_heap(UINT64 ns, std::atomic<UINT64>& sum, std::atomic<UINT64>& count, std::atomic<UINT64>& most)
 {
@@ -47,7 +52,8 @@ static void larp_note_heap(UINT64 ns, std::atomic<UINT64>& sum, std::atomic<UINT
     while (ns > seen && !most.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {}
 }
 
-// `create_ns, create_n, create_most, free_ns, free_n, free_most` since the last call.
+// `create_ns, create_n, create_most, free_ns, free_n, free_most, free_call_ns, free_call_n,
+// free_call_most, budget_ns, budget_n, budget_most` since the last call.
 extern "C" void larp_d3d12ma_heap_times(UINT64* out)
 {
     out[0] = g_larpHeapCreateNs.exchange(0);
@@ -56,6 +62,12 @@ extern "C" void larp_d3d12ma_heap_times(UINT64* out)
     out[3] = g_larpHeapFreeNs.exchange(0);
     out[4] = g_larpHeapFreeN.exchange(0);
     out[5] = g_larpHeapFreeMost.exchange(0);
+    out[6] = g_larpFreeNs.exchange(0);
+    out[7] = g_larpFreeN.exchange(0);
+    out[8] = g_larpFreeMost.exchange(0);
+    out[9] = g_larpFreeBudgetNs.exchange(0);
+    out[10] = g_larpFreeBudgetN.exchange(0);
+    out[11] = g_larpFreeBudgetMost.exchange(0);
 }
 #ifndef _WIN32
     #include <shared_mutex>
@@ -8774,13 +8786,18 @@ HRESULT BlockVector::Allocate(
 
 void BlockVector::Free(Allocation* hAllocation)
 {
+    auto larp_free_began = std::chrono::steady_clock::now();
     NormalBlock* pBlockToDelete = NULL;
 
     bool budgetExceeded = false;
     if (IsHeapTypeStandard(m_HeapProps.Type))
     {
+        auto larp_budget_began = std::chrono::steady_clock::now();
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+        larp_note_heap((UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - larp_budget_began).count(),
+                       g_larpFreeBudgetNs, g_larpFreeBudgetN, g_larpFreeBudgetMost);
         budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
     }
 
@@ -8832,6 +8849,9 @@ void BlockVector::Free(Allocation* hAllocation)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
+    larp_note_heap((UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - larp_free_began).count(),
+                   g_larpFreeNs, g_larpFreeN, g_larpFreeMost);
 }
 
 HRESULT BlockVector::CreateResource(
