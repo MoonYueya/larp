@@ -1,4 +1,4 @@
-//! Frame generation between the title's presented frames, by one of two
+﻿//! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
 //! the title's (none, or one to five: 2x to 6x) and by which
@@ -2368,12 +2368,12 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // Each picture at its own step of the title's frame time, counted from
-    // the moment the generation was recorded (the latest present of the
-    // title's): the generated ones at the steps after it, the title's own at
-    // the next present. A frame that comes late is not chased: its times are
-    // ahead of this moment, and one the pacer finds already due is shown at
-    // once (`take_due`), never a burst of past times.
+    crate::host::frames_generated();
+    // The first generated frame now; the others and the title's own at
+    // even steps of its frame time.
+    p.show(host, Shown::Generated(0));
+    // The steps start when the card has made that picture (`pacer`).
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     let base = Instant::now();
     for k in 0..each {
@@ -2426,7 +2426,7 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 }
 
 /// Presents the swap chain's current frame at interval 0: the even pace is
-/// [`pacer`]'s own (absolute times), not DXGI's wait for a refresh — a
+/// [`pacer`]'s own (absolute times), not DXGI's wait for a refresh 鈥?a
 /// blocking present measured 340 to 400 ms of GPU waiting a frame with the
 /// rest of the layer's lists behind it on the queue. Called out of
 /// [`PRESENTING`]'s lock all the same.
