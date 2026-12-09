@@ -612,6 +612,11 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // Where the time went, for a placement that took long: `entered` to `began` is the gate (the
+    // allocator and the budget's answer, before the shim), `began` to after the call is the shim's
+    // own, and the three parts cover only part of that — the rest is `gap`, time in the shim
+    // outside the instrumented calls (or a thread the system suspended between them).
+    let entered = std::time::Instant::now();
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -635,6 +640,7 @@ pub(crate) fn texture(
         )
     };
     let took = began.elapsed().as_nanos() as u64;
+    let gate = began.saturating_duration_since(entered).as_nanos() as u64;
     PLACE_TIME.add(took);
     if made.is_ok() && how & 8 != 0 {
         HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -666,8 +672,16 @@ pub(crate) fn texture(
                 }
                 None => (None, None),
             };
+            let gap = took
+                .saturating_sub(parts[0])
+                .saturating_sub(parts[1])
+                .saturating_sub(parts[2]);
+            let wall = entered.elapsed().as_nanos() as u64;
             tracing::info!(
                 ms = took as f64 / 1e6,
+                wall_ms = wall as f64 / 1e6,
+                gate_ms = gate as f64 / 1e6,
+                gap_ms = gap as f64 / 1e6,
                 size = bytes,
                 how,
                 grow,
