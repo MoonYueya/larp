@@ -1978,6 +1978,9 @@ fn slow_line(frames: f64) {
     let [prebuilt, prebuild_skipped] = crate::texheap::take_prebuilt();
     if prebuilt > 0 || prebuild_skipped > 0 {
         parts.push(format!("blocks pre-built on larp-texheap {prebuilt}, {prebuild_skipped} requests not served"));
+        if let Some(s) = site_line("a pre-built block", crate::texheap::take_prebuild_time(), frames) {
+            parts.push(s);
+        }
     }
     if let Some(s) = site_line("kept textures dropped", mips[1], frames) {        parts.push(format!("{s}, {:.1} MB", mips_counts[1] as f64 / 1e6));
     }
