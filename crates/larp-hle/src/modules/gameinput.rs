@@ -387,6 +387,21 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
 
+/// The blocked-input log names the startup pipeline hold (a cold shader cache
+/// makes it last the whole cold compile, and until then every key the title
+/// would take — the measure harness's posted ones included — is cleared
+/// before the devices see it), the F10 menu, or both, and nothing otherwise.
+#[test]
+fn the_blocked_input_reason_names_the_pipeline_hold_and_the_f10_menu() {
+    assert_eq!(blocked_reason(false, false), None);
+    let hold_only = blocked_reason(false, true).expect("the hold blocks");
+    assert!(hold_only.contains("pipeline hold"), "{hold_only}");
+    let menu_only = blocked_reason(true, false).expect("the menu blocks");
+    assert!(menu_only.contains("F10 menu"), "{menu_only}");
+    let both = blocked_reason(true, true).expect("both block");
+    assert!(both.contains("pipeline hold") && both.contains("F10 menu"), "{both}");
+}
+
 /// In Auto only a button, the right stick (the look channel) or a trigger
 /// claims the keyboard's mapped path. The left stick walking or steering
 /// alone keeps the keyboard mapped (`pad_claims`, the same dead zone
@@ -715,6 +730,58 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+/// Why the title is kept from its input this poll (`None`: it is not). The
+/// startup pipeline hold (`larp_gpu::pipeline::holding_input`) keeps the
+/// title at its menu until every pipeline of its list is made — with a cold
+/// shader cache that is the whole cold compile, and until then [`State::poll`]
+/// clears the keys before the keyboard device sees them, so the title's key
+/// table never changes and every key, the measurement harness's posted ones
+/// included, looks dead.
+fn blocked_reason(menu: bool, holding: bool) -> Option<&'static str> {
+    match (menu, holding) {
+        (true, true) => Some("the F10 menu is open and the startup pipeline hold is on"),
+        (true, false) => Some("the F10 menu is open"),
+        (false, true) => {
+            Some("the startup pipeline hold is on (the title sits at its menu until its listed pipelines are made)")
+        }
+        (false, false) => None,
+    }
+}
+
+/// The poll thread's log of why the title takes no input: on the flip, and
+/// every 30 s while the same reason lasts. A hold that outlasts the
+/// measurement harness's window (a cold shader cache makes the startup one
+/// the whole cold compile) is then in the log instead of looking like dead
+/// keys across the whole input chain.
+fn note_blocked(menu: bool, holding: bool) {
+    static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// How often the same reason is repeated while it lasts.
+    const EVERY_US: u64 = 30_000_000;
+    let idx = match (menu, holding) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    };
+    let shown = SHOWN.swap(idx, Ordering::Relaxed);
+    let now = now();
+    if shown != idx {
+        NEXT.store(now.saturating_add(EVERY_US), Ordering::Relaxed);
+        match blocked_reason(menu, holding) {
+            Some(why) => tracing::info!(why, "input: the title is kept from its input"),
+            None if shown != 0 => tracing::info!("input: the title takes its input again"),
+            None => {}
+        }
+    } else if idx != 0 && now >= NEXT.load(Ordering::Relaxed) {
+        NEXT.store(now.saturating_add(EVERY_US), Ordering::Relaxed);
+        // `idx != 0` says `blocked_reason` is `Some` here.
+        if let Some(why) = blocked_reason(menu, holding) {
+            tracing::info!(why, "input: the title is still kept from its input");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1133,7 +1200,10 @@ impl Hub {
         let keys = ring_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let menu_open = menu_input(&pads, &keys);
+        let holding = larp_gpu::pipeline::holding_input();
+        note_blocked(menu_open, holding);
+        let blocked = menu_open || holding;
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
