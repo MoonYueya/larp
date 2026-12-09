@@ -29,6 +29,34 @@
 #include <cstdlib>
 #include <cstdint>
 #include <malloc.h> // for _aligned_malloc, _aligned_free
+#include <atomic>
+#include <chrono>
+
+// The layer's diagnostic (this fork's only addition to the released file): how long the kernel's
+// `CreateHeap` and a heap's release take, summed here because both happen inside the allocator
+// (`MemoryBlock::Init`, `MemoryBlock::~MemoryBlock`). A placement's cost and larp-retire's seconds
+// are both made of these; timed here rather than guessed from the callers.
+static std::atomic<UINT64> g_larpHeapCreateNs{0}, g_larpHeapCreateN{0}, g_larpHeapCreateMost{0};
+static std::atomic<UINT64> g_larpHeapFreeNs{0}, g_larpHeapFreeN{0}, g_larpHeapFreeMost{0};
+
+static void larp_note_heap(UINT64 ns, std::atomic<UINT64>& sum, std::atomic<UINT64>& count, std::atomic<UINT64>& most)
+{
+    sum.fetch_add(ns, std::memory_order_relaxed);
+    count.fetch_add(1, std::memory_order_relaxed);
+    UINT64 seen = most.load(std::memory_order_relaxed);
+    while (ns > seen && !most.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {}
+}
+
+// `create_ns, create_n, create_most, free_ns, free_n, free_most` since the last call.
+extern "C" void larp_d3d12ma_heap_times(UINT64* out)
+{
+    out[0] = g_larpHeapCreateNs.exchange(0);
+    out[1] = g_larpHeapCreateN.exchange(0);
+    out[2] = g_larpHeapCreateMost.exchange(0);
+    out[3] = g_larpHeapFreeNs.exchange(0);
+    out[4] = g_larpHeapFreeN.exchange(0);
+    out[5] = g_larpHeapFreeMost.exchange(0);
+}
 #ifndef _WIN32
     #include <shared_mutex>
 #endif
@@ -8420,7 +8448,11 @@ MemoryBlock::~MemoryBlock()
 {
     if (m_Heap)
     {
+        auto larp_began = std::chrono::steady_clock::now();
         m_Heap->Release();
+        larp_note_heap((UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - larp_began).count(),
+                       g_larpHeapFreeNs, g_larpHeapFreeN, g_larpHeapFreeMost);
         m_Allocator->m_Budget.RemoveBlock(
             m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
     }
@@ -8437,6 +8469,7 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Flags = m_HeapFlags;
 
     HRESULT hr;
+    auto larp_began = std::chrono::steady_clock::now();
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     ID3D12Device4* const device4 = m_Allocator->GetDevice4();
     if (device4)
@@ -8452,6 +8485,9 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
 
     if (SUCCEEDED(hr))
     {
+        larp_note_heap((UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - larp_began).count(),
+                       g_larpHeapCreateNs, g_larpHeapCreateN, g_larpHeapCreateMost);
         m_Allocator->m_Budget.AddBlock(
             m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
     }

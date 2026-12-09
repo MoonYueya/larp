@@ -107,6 +107,16 @@ unsafe extern "C" {
     fn larp_d3d12ma_prebuild(heaps: *mut c_void, pool: u32, seed: u64, out: *mut *mut c_void, made: *mut u32) -> HRESULT;
     fn larp_d3d12ma_prebuild_release(seed: *mut c_void);
     fn larp_d3d12ma_pool_free(heaps: *mut c_void, pool: u32, free: *mut u64);
+    fn larp_d3d12ma_heap_times(out: *mut u64);
+}
+
+/// What the kernel's `CreateHeap` and a heap's release took since the last call:
+/// `[create_ns, create_n, create_most, free_ns, free_n, free_most]`.
+pub(crate) fn take_heap_times() -> [u64; 6] {
+    let mut out = [0u64; 6];
+    // SAFETY: the D3D12MA file's out pointer is ours.
+    unsafe { larp_d3d12ma_heap_times(out.as_mut_ptr()) };
+    out
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from

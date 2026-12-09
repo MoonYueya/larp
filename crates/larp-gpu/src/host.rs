@@ -2022,8 +2022,7 @@ fn slow_line(frames: f64) {
             ));
         }
     }
-    let [prebuilt, prebuild_skipped] = crate::texheap::take_prebuilt();
-    if prebuilt > 0 || prebuild_skipped > 0 {
+    let [prebuilt, prebuild_skipped] = crate::texheap::take_prebuilt();    if prebuilt > 0 || prebuild_skipped > 0 {
         parts.push(format!("blocks pre-built on larp-texheap {prebuilt}, {prebuild_skipped} requests not served"));
         let ([calls, ns, most], least) = crate::texheap::take_prebuild_time();
         if calls > 0 {
@@ -2036,7 +2035,20 @@ fn slow_line(frames: f64) {
             ));
         }
     }
-    if let Some(s) = site_line("kept textures dropped", mips[1], frames) {        parts.push(format!("{s}, {:.1} MB", mips_counts[1] as f64 / 1e6));
+    let heap_times = crate::texheap::take_heap_times();
+    if heap_times[0] + heap_times[3] > 0 {
+        parts.push(format!(
+            "heaps made {:.2}/frame ({} ms in all, {} at most), released {:.2}/frame ({} ms in all, {} at most)",
+            heap_times[1] as f64 / frames,
+            heap_times[0] as f64 / 1e6,
+            heap_times[2] as f64 / 1e6,
+            heap_times[4] as f64 / frames,
+            heap_times[3] as f64 / 1e6,
+            heap_times[5] as f64 / 1e6
+        ));
+    }
+    if let Some(s) = site_line("kept textures dropped", mips[1], frames) {
+        parts.push(format!("{s}, {:.1} MB", mips_counts[1] as f64 / 1e6));
     }
     if let Some(s) = site_line("empty streamed heaps given back", mips[2], frames) {
         parts.push(format!("{s}, {} heaps", mips_counts[2]));
