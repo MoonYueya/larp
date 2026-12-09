@@ -46,13 +46,15 @@
 //! block is deleted by D3D12MA the moment it is empty (`BlockVector::Free`),
 //! so the block stays only while something lies in it. The next placements
 //! find that room and ask the kernel for nothing. The worker checks the
-//! budget's word (`cardmem::may_grow`) first, so a pre-build happens only
-//! where a block would be made anyway; a placement never waits on it, and a
-//! placement that finds no room behaves exactly as it does with the switch
-//! off (the shim's own retry makes the block). At most one seed is kept per
-//! pool (three pools, 16 MB a block: 48 MB built ahead at most), and each is
-//! let go after five quiet seconds, when the block, empty, goes back with
-//! `release_empty` while the card is over target.
+//! card's own budget (`cardmem::may_prebuild`: the budget less a margin, not
+//! the layer's target, because a burst is exactly when the use sits between
+//! the two), so a pre-build happens only where a block would be made anyway;
+//! a placement never waits on it, and a placement that finds no room behaves
+//! exactly as it does with the switch off (the shim's own retry makes the
+//! block). At most one seed is kept per pool (three pools, 16 MB a block:
+//! 48 MB built ahead at most), and each is let go after five quiet seconds,
+//! when the block, empty, goes back with `release_empty` while the card is
+//! over target.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -490,7 +492,7 @@ fn start_prebuild_worker() -> Option<std::sync::mpsc::SyncSender<u32>> {
                             // SAFETY: a live allocation of the worker's.
                             unsafe { larp_d3d12ma_prebuild_release(seed) };
                         }
-                        if !crate::cardmem::may_grow(BLOCK) {
+                        if !crate::cardmem::may_prebuild(BLOCK) {
                             PREBUILD_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }

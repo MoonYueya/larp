@@ -288,8 +288,44 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    within_target(f.used, grown, bytes, f.target())
 }
+
+/// [`may_grow`]'s rule, on figures: the use, with what the streamed textures'
+/// heaps grew by since the look, with one more `bytes`, at or under the
+/// target.
+fn within_target(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
+    used.saturating_add(grown).saturating_add(bytes) <= target
+}
+
+/// Whether a block of `bytes` may be built **ahead of need**
+/// (`crate::texheap`'s pre-build): the same figures, against the card's own
+/// budget less [`PREBUILD_MARGIN`], rather than the layer's target.
+///
+/// The pre-build is a block a burst would make anyway, only earlier, so it
+/// does not raise the steady state the target exists to hold: it is let go
+/// after a few quiet seconds and `release_empty` gives it back while the card
+/// is over target. The target itself is the wrong gate for it: a streaming
+/// burst is exactly when the use sits between the target and the budget
+/// (measured: use 7,459-7,860 MB against a target of 7,100-7,450 and a
+/// budget of 7,588-7,958), so a target gate refused every pre-build exactly
+/// where it was needed (198 requests, none served). With no figures, it may.
+pub(crate) fn may_prebuild(bytes: u64) -> bool {
+    let (Some(f), at_look) = look() else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    within_budget(f.used, grown, bytes, f.budget, PREBUILD_MARGIN)
+}
+
+/// [`may_prebuild`]'s rule, on figures: the use, with what the streamed
+/// textures' heaps grew by since the look, with one more `bytes`, and
+/// `margin` under the budget.
+fn within_budget(used: u64, grown: u64, bytes: u64, budget: u64, margin: u64) -> bool {
+    used.saturating_add(grown).saturating_add(bytes).saturating_add(margin) <= budget
+}
+
+/// The room the pre-build leaves under the card's budget for the kernel's own
+/// work around a heap's making.
+const PREBUILD_MARGIN: u64 = 64 << 20;
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
@@ -414,6 +450,26 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::Timed;
+
+    #[test]
+    fn a_prebuild_is_allowed_up_to_the_budget_less_a_margin_not_merely_to_the_target() {
+        let (block, margin) = (16u64, 64u64);
+        // Under the target's usual relation to the budget: the plain target
+        // rule would refuse, the budget rule allows — the case the pre-build
+        // exists for (`used` between target and budget).
+        assert!(!super::within_target(1000 + block, 0, block, 1000 + block));
+        assert!(super::within_budget(1000 + block, 0, block, 1000 + 2 * block + margin, margin));
+        // Up to the budget less the margin: allowed.
+        assert!(super::within_budget(1000, 0, block, 1000 + block + margin, margin));
+        // One byte past it: not allowed.
+        assert!(!super::within_budget(1000, 0, block, 1000 + block + margin - 1, margin));
+        // Heaps grown since the look count with the use.
+        assert!(!super::within_budget(1000, 1, block, 1000 + block + margin, margin));
+        // Saturating: nothing wraps into room.
+        assert!(!super::within_budget(u64::MAX, 0, block, 1000 + block + margin, margin));
+        assert!(!super::within_budget(1000, u64::MAX, block, 1000 + block + margin, margin));
+        assert!(!super::within_budget(1000, 0, u64::MAX, 1000 + block + margin, margin));
+    }
 
     #[test]
     fn a_timing_sums_the_calls_keeps_the_longest_and_starts_again() {
