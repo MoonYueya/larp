@@ -1148,8 +1148,14 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    // The heap slots that show it keep it until the title writes them again;
+    // it is retired outside the registry lock, which a large release would
+    // otherwise hold against `show()` on the title's thread.
+    let old = {
+        let mut guard = heap_slots();
+        guard.as_mut().and_then(|s| s.built.remove(&at))
+    };
+    if let Some(old) = old {
         crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
@@ -1713,6 +1719,35 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long [`Remake::drop`] waited for and kept [`HEAP_SLOTS`], and how many
+/// remakes ran, for the always-on line of the title's threads: releasing a
+/// slot's old resources under the registry lock blocks `show()` there.
+pub(crate) static REMAKE_WAIT: crate::cardmem::Timed = crate::cardmem::Timed::new();
+pub(crate) static REMAKE_HELD: crate::cardmem::Timed = crate::cardmem::Timed::new();
+pub(crate) static REMAKE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// What the remakes since the last call did to the registry: `[calls, ns,
+/// most]` for the lock wait and for the hold, and the remakes.
+pub(crate) fn take_remake_slots() -> ([u64; 3], [u64; 3], u64) {
+    (REMAKE_WAIT.take(), REMAKE_HELD.take(), REMAKE_COUNT.swap(0, Ordering::Relaxed))
+}
+
+/// What `Remake::drop` takes out of the registry to drop once the lock is
+/// let go: a slot's old top level, its earlier range's holder, or its span.
+enum RetiredOld {
+    Holds(std::sync::Arc<Holds>),
+    Span(std::sync::Arc<Span>),
+}
+
+impl RetiredOld {
+    fn retire(self) {
+        match self {
+            Self::Holds(h) => crate::host::retire(h),
+            Self::Span(s) => crate::host::retire(s),
+        }
+    }
+}
+
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
 /// while the host side was not ready, dispatches of programs that read heap structures, those
 /// dispatched while no slot showed a structure.
@@ -1728,36 +1763,42 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut s = heap_slots();
-    let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
-            span: None,
-            holds: None,
-        })
-    });
-    let Some(shown) = shown else {
-        H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
-        return None;
+    let (resource, old) = {
+        let mut s = heap_slots();
+        let s = s.get_or_insert_with(Slots::default);
+        let shown = s.built.get(&title).cloned().or_else(|| {
+            made().map(|r| Shown {
+                resource: r.empty.clone(),
+                gpu: r.empty_gpu,
+                span: None,
+                holds: None,
+            })
+        });
+        let Some(shown) = shown else {
+            H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
+            s.by_handle.insert(handle, (title, None));
+            return None;
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
+            },
+        };
+        let host = host()?;
+        // SAFETY: a slot of our heap; a structure view names no resource.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+        crate::shows::wrote(at, None, "as a structure's view");
+        let resource = shown.resource.clone();
+        let old = s.by_handle.insert(handle, (title, Some(shown))).and_then(|(_, old)| old);
+        (resource, old)
     };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_UNKNOWN,
-        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
-        },
-    };
-    let host = host()?;
-    // SAFETY: a slot of our heap; a structure view names no resource.
-    unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
-    crate::shows::wrote(at, None, "as a structure's view");
-    let resource = shown.resource.clone();
-    // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    // What it showed before goes once the submissions running now have
+    // finished, and outside the registry lock: dropping it can release a
+    // large resource, which must not block `show()` on another thread.
+    if let Some(old) = old {
         crate::host::retire(old);
     }
     Some(resource)
@@ -1775,11 +1816,12 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
+    let in_place = {
+        let mut olds = Vec::new();
         let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
+        let in_place = s.as_mut().is_some_and(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu));
+        if in_place {
+            let s = s.as_mut().expect("the registry was just seen");
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
@@ -1788,14 +1830,23 @@ fn shown_built(
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    olds.push(RetiredOld::Holds(old));
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    olds.push(RetiredOld::Span(old));
                 }
             }
-            return;
         }
+        drop(s);
+        // Outside the registry lock: a range's holder can release a large
+        // resource, which must not block `show()` on another thread.
+        for old in olds {
+            old.retire();
+        }
+        in_place
+    };
+    if in_place {
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
@@ -1814,31 +1865,52 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
-            let mut s = heap_slots();
-            let s = s.get_or_insert_with(Slots::default);
-            let gpu = shown.gpu;
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
-            }
-            s.by_handle
+        let gpu = shown.gpu;
+        let wait_began = std::time::Instant::now();
+        let mut guard = heap_slots();
+        REMAKE_WAIT.add(wait_began.elapsed().as_nanos() as u64);
+        let held_began = std::time::Instant::now();
+        let (handles, old_built): (Vec<u64>, Option<Shown>) = {
+            let s = guard.get_or_insert_with(Slots::default);
+            let old = s.built.insert(self.dest, shown);
+            let handles = s
+                .by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
                 .map(|(&h, _)| h)
-                .collect()
+                .collect();
+            (handles, old)
         };
+        REMAKE_HELD.add(held_began.elapsed().as_nanos() as u64);
+        REMAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        // Outside the registry lock: releasing the slot's old top level can
+        // take tens of milliseconds, and `show()` on the title's thread must
+        // not wait behind it.
+        if let Some(old) = old_built {
+            crate::host::retire(old);
+        }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
+            let wait_began = std::time::Instant::now();
+            let mut guard = heap_slots();
+            REMAKE_WAIT.add(wait_began.elapsed().as_nanos() as u64);
+            let held_began = std::time::Instant::now();
+            let mut olds = Vec::new();
+            if let Some(s) = guard.as_mut() {
                 for h in &stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+                        olds.push(old);
                     }
                 }
+            }
+            REMAKE_HELD.add(held_began.elapsed().as_nanos() as u64);
+            drop(guard);
+            for old in olds {
+                crate::host::retire(old);
             }
         }
         for handle in now {
@@ -1868,16 +1940,23 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
+    let (stale_olds, unmade): (Vec<Shown>, Vec<u64>) = {
+        let mut guard = heap_slots();
+        let s = guard.get_or_insert_with(Slots::default);
+        let mut olds = Vec::new();
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                olds.push(old);
             }
         }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
+        let unmade = s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect();
+        (olds, unmade)
     };
+    // Outside the registry lock: a slot's old top level can release a large
+    // resource, which must not block `show()` on another thread.
+    for old in stale_olds {
+        crate::host::retire(old);
+    }
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }

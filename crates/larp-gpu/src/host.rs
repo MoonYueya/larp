@@ -1718,6 +1718,77 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+/// The single thread that drops [`RETIRED`] batches, in the order they were
+/// retired in: `rt::Remake::drop` writes the heap-slot registry and retires
+/// what it replaces, so the order of the drops is the registry's final state.
+///
+/// It is woken with a submission watermark and drains every entry stamped at
+/// or below it, in the order they were retired in, so a wake lost to a full
+/// queue loses no work: the next drain reads the watermark again. The thread
+/// holds no idle retire gate: every entry it may drop waited for submissions
+/// that have finished, which is what the gate protects for. The drop itself
+/// takes no heap-slot registry lock (`rt::Remake::drop` collects what it
+/// retires and releases the lock before dropping), so `show()` on the title's
+/// thread never waits for it. `LARP_RETIRE_THREAD=0` keeps the drop inline
+/// in [`bury`] (the A/B arm).
+#[cfg(not(test))]
+fn retire_tx() -> Option<&'static std::sync::mpsc::SyncSender<u64>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<u64>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let on = std::env::var_os("LARP_RETIRE_THREAD").is_none_or(|v| v != "0");
+        if !on {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(1);
+        std::thread::Builder::new()
+            .name("larp-retire".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while rx.recv().is_ok() {
+                    loop {
+                        let finished = RETIRE_WATERMARK.load(Ordering::SeqCst);
+                        let batch = take_retired_ready(finished);
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let began = std::time::Instant::now();
+                        let objects = batch.len() as u64;
+                        drop(batch);
+                        RETIRE_TIME.add(began.elapsed().as_nanos() as u64);
+                        RETIRE_OBJECTS.fetch_add(objects, Ordering::Relaxed);
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
+/// Takes the [`RETIRED`] entries whose submission count is at most
+/// `finished`, in the order they were retired in (a partition keeps a
+/// `Vec`'s order).
+fn take_retired_ready(finished: u64) -> Vec<(u64, Retired)> {
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    if retired.is_empty() {
+        return Vec::new();
+    }
+    let (done, keep) = std::mem::take(&mut *retired)
+        .into_iter()
+        .partition(|(at, _)| *at <= finished);
+    *retired = keep;
+    if !done.is_empty() {
+        RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+    }
+    done
+}
+
 /// The time [`bury`] spent dropping retired host objects on this thread (a
 /// batch lands when a submission lands, often during a streaming burst), by
 /// what it drops: [`RETIRED`] (with completion actions) and
@@ -1727,6 +1798,25 @@ static BURY_RETIRED_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
 static BURY_RELEASE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
 static BURY_RETIRED_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BURY_RELEASE_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What `larp-retire` dropped and how long it took: the [`RETIRED`] objects
+/// with completion actions (`rt::Remake` updates the heap-slot registry and
+/// retires what it replaces) are dropped there, in the order they were
+/// retired in, so the title's and the lander's threads do not pay for them.
+/// `LARP_RETIRE_THREAD=0` keeps [`bury`]'s drop inline (the A/B arm).
+static RETIRE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static RETIRE_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The highest submission count whose retirements may be dropped. A higher
+/// watermark subsumes a lower one, so a wake lost to a full queue loses no
+/// work: the next drain reads the watermark again.
+#[cfg(not(test))]
+static RETIRE_WATERMARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What `larp-retire` dropped since the last call: `[calls, ns, most]` and
+/// the objects.
+pub(crate) fn take_retire_thread() -> ([u64; 3], u64) {
+    (RETIRE_TIME.take(), RETIRE_OBJECTS.swap(0, Ordering::Relaxed))
+}
 
 /// What [`bury`] dropped since the last call: the retired objects and the
 /// release-only ones, each `[calls, ns, most]` with their objects.
@@ -1911,6 +2001,22 @@ fn slow_line(frames: f64) {
     if let Some(s) = site_line("retired objects dropped (with completion actions)", bury_retired, frames) {
         parts.push(format!("{s}, {buried_retired} objects"));
     }
+    let (retire_thread, retired_thread) = take_retire_thread();
+    if let Some(s) = site_line("retired objects dropped on larp-retire", retire_thread, frames) {
+        parts.push(format!("{s}, {retired_thread} objects"));
+    }
+    let (remake_wait, remake_held, remakes) = crate::rt::take_remake_slots();
+    if remakes > 0 {
+        parts.push(format!(
+            "remakes applied {:.2}/frame, waited {:.3} ms for the heap-slot registry ({:.3} at most) \
+             and kept it {:.3} ms ({:.3} at most)",
+            remakes as f64 / frames,
+            remake_wait[1] as f64 / 1e6 / remakes as f64,
+            remake_wait[2] as f64 / 1e6,
+            remake_held[1] as f64 / 1e6 / remakes as f64,
+            remake_held[2] as f64 / 1e6
+        ));
+    }
     if let Some(s) = site_line("release-only objects dropped here", bury_release, frames) {
         parts.push(format!("{s}, {buried_release} objects"));
     }
@@ -1924,32 +2030,37 @@ fn slow_line(frames: f64) {
 }
 
 /// Drops what waited for submissions up to `finished`.
-/// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
-/// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// `RETIRED` (which may hold completion actions like `rt::Remake`) goes to
+/// the ordered `larp-retire` thread, which drops it in retirement order;
+/// `RETIRED_RELEASE` (release-only COM uploads/shadows) is handed to the
+/// bounded `larp-reaper` worker when enabled and within `REAPER_BYTE_BUDGET`,
+/// falling back to inline drop otherwise. With `LARP_RETIRE_THREAD=0` (or a
+/// retire thread that ended) both are dropped here.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            if !done.is_empty() {
-                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
-            }
-            done
+    // A drop with a completion action can be the longest work of a frame:
+    // measured 2026-12-09, batches took 14-106 ms among frames of 33 ms - a
+    // stutter several frames long. The heap-slot registry lock is the other
+    // half of it: `rt::Remake::drop` used to release resources under it,
+    // blocking `show()` on the title's thread for as long as the release.
+    #[cfg(not(test))]
+    let offloaded = match retire_tx() {
+        Some(tx) => {
+            RETIRE_WATERMARK.fetch_max(finished, Ordering::SeqCst);
+            !matches!(tx.try_send(finished), Err(std::sync::mpsc::TrySendError::Disconnected(_)))
         }
+        None => false,
     };
-    let objects = done.len() as u64;
-    if objects > 0 {
-        let began = std::time::Instant::now();
-        drop(done);
-        BURY_RETIRED_TIME.add(began.elapsed().as_nanos() as u64);
-        BURY_RETIRED_OBJECTS.fetch_add(objects, Ordering::Relaxed);
+    #[cfg(test)]
+    let offloaded = false;
+    if !offloaded {
+        let done = take_retired_ready(finished);
+        let objects = done.len() as u64;
+        if objects > 0 {
+            let began = std::time::Instant::now();
+            drop(done);
+            BURY_RETIRED_TIME.add(began.elapsed().as_nanos() as u64);
+            BURY_RETIRED_OBJECTS.fetch_add(objects, Ordering::Relaxed);
+        }
     }
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -16210,6 +16321,36 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn take_retired_ready_keeps_retirement_order_across_watermarks() {
+        // What the ordered retire thread relies on: a drain takes the
+        // smallest stamps first, in the order they were retired, and leaves
+        // the rest for a later watermark.
+        let _state = StateGuard::enter(0, 0);
+        let seen: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        struct Mark(Arc<Mutex<Vec<u32>>>, u32);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(self.1);
+            }
+        }
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            retired.push((2, Retired(Box::new(Mark(seen.clone(), 1)))));
+            retired.push((5, Retired(Box::new(Mark(seen.clone(), 2)))));
+            retired.push((7, Retired(Box::new(Mark(seen.clone(), 3)))));
+            RETIRED_QUEUED.fetch_add(3, Ordering::SeqCst);
+        }
+        let ready = take_retired_ready(5);
+        assert_eq!(ready.len(), 2, "only the two settled retirements are taken");
+        drop(ready);
+        assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![1, 2]);
+        assert_eq!(RETIRED_QUEUED.load(Ordering::SeqCst), 1);
+        drop(take_retired_ready(7));
+        assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![1, 2, 3]);
+        assert_eq!(RETIRED_QUEUED.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn execute_own_active_guard_defers_retire_until_submission_finishes() {
         let _state = StateGuard::enter(10, 10);
 
@@ -18024,12 +18165,21 @@ impl Host {
     /// Committed: this is the title's memory copies, vertex data, bind
     /// scratch and read-back buffers, the widest and hardest to prove of the
     /// paths, and a pool of ours hands a released piece to the next
-    /// allocation at once. The title reported interpenetration with it pooled;
-    /// the kernel's committed release is the safe path here (the piece pools
-    /// stay where a retire path holds the buffer until the card is done with
-    /// it: the depth twin's, the alias's, the shadow's hashes). The one 830 ms
-    /// call this path made under commit pressure (`crate::cardmem`) is a
-    /// separate problem from its lifetime.
+    /// allocation at once.
+    ///
+    /// **The pooling note that stood here was a misattribution** (corrected
+    /// 2026-12-09): it read "the title reported interpenetration with it
+    /// pooled", and took that as pooling being unsafe here. What was unsafe
+    /// was pooling *without* waiting for the card: a piece handed to the next
+    /// allocation while a submission still read it is the bug, and the fix is
+    /// the retire path this file already has for the piece pools below (the
+    /// depth twin's, the alias's, the shadow's hashes hold a buffer until the
+    /// card is done). Uncommitted pooling + retire has never been tried for
+    /// this path; the committed release is what a checkout without that work
+    /// does today, and it costs about 0.05 ms a frame (0.03-0.04 commits a
+    /// frame, 1.4-3.5 ms at most) - too little to be worth that change now.
+    /// The one 830 ms call this path made under commit pressure
+    /// (`crate::cardmem`) is a separate problem from its lifetime.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         crate::made::at("shared buffer", size);

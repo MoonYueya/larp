@@ -52,9 +52,15 @@ pub(crate) enum Call {
     /// A wait for a frame event that blocks (the flip event before each
     /// present).
     EventWait,
+    /// A draw or dispatch recorded on a title list: the stage binds, the
+    /// tables' lists and the host's own draw call inside it.
+    Record,
+    /// Any other method of a title list that records into a host list (a
+    /// setter, a barrier, a copy).
+    ListCall,
 }
 
-const CALLS: usize = 6;
+const CALLS: usize = 8;
 const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
@@ -62,6 +68,8 @@ const NAMES: [&str; CALLS] = [
     "the present",
     "polls of a frame event",
     "blocking waits for a frame event",
+    "draws and dispatches recorded",
+    "other list calls recorded",
 ];
 
 /// Something the title's threads do in a frame, placed in the frame by

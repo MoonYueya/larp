@@ -275,11 +275,48 @@ pub fn texture_drop_status() -> String {
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// target, and the frame has not already made [`HEAPS_A_FRAME`] heaps.
+///
+/// The count bounds a stutter: making a heap is a synchronous `CreateHeap`
+/// on the title's thread, and entering a scene made 17 in one frame - the
+/// sample at 2026-12-09 10:53:21 held a 1,241 ms frame with `host textures
+/// placed 74.15/frame (35.044 at most), 17 of them made a heap`. Answering
+/// false here is not a refusal: the allocator reads it as
+/// `ALLOCATION_FLAG_NEVER_ALLOCATE` and, when no heap of its pools has room,
+/// retries with a heap allowed (`shim.cpp`), so a texture is never lost -
+/// only what would have been a heap of this frame waits for a later one.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    if f.used + grown + bytes > f.target() {
+        return false;
+    }
+    take_heap_made()
+}
+
+/// The heaps this frame may still make, taken when one is allowed.
+static HEAPS_LEFT: std::sync::atomic::AtomicU32 = const { std::sync::atomic::AtomicU32::new(HEAPS_A_FRAME) };
+/// The frame [`HEAPS_LEFT`] was counted in (0: none yet).
+static HEAPS_FRAME: std::sync::atomic::AtomicU64 = const { std::sync::atomic::AtomicU64::new(0) };
+/// The heaps one frame may make: entering a scene made 17 in a frame with a
+/// 1,241 ms sample against 33 ms frames; three a frame still fills the card
+/// in well under a second at 30 fps and keeps each frame's `CreateHeap` work
+/// to a third of what 17 were.
+const HEAPS_A_FRAME: u32 = 3;
+
+/// Takes one of the frame's heap allowance; `false` when it is spent.
+fn take_heap_made() -> bool {
+    let frame = crate::frame::current();
+    if HEAPS_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+        HEAPS_LEFT.store(HEAPS_A_FRAME, std::sync::atomic::Ordering::Relaxed);
+    }
+    HEAPS_LEFT
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |left| left.checked_sub(1),
+        )
+        .is_ok()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
