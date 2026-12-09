@@ -2309,6 +2309,25 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
+/// Where the pointer was when the capture began: the capture pins it to the client's centre (a
+/// 1×1 clip, [`clip_cursor_to_client_center`]), and [`os_unclip`] gives this place back, so a menu
+/// or a lost focus shows the pointer where the user left it rather than at the centre it was
+/// pinned to. Taken (set to `None`) when given back, so a second release does not move it again.
+static SAVED_CURSOR: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+/// Remembers the pointer's screen position before the capture pins it to the centre. The window's
+/// thread (inside [`set_capture`]).
+#[cfg(windows)]
+fn save_cursor_before_capture() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: a plain query on this thread's input queue.
+    if unsafe { GetCursorPos(&mut at) } != 0 {
+        *SAVED_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((at.x, at.y));
+    }
+}
+
 #[cfg(windows)]
 fn os_clip_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     #[cfg(test)]
@@ -2366,9 +2385,14 @@ fn os_unclip() {
     if with_mock_os(|mock| mock.ops.push(MockOsOp::Unclip)).is_some() {
         return;
     }
-    use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
     unsafe {
         ClipCursor(std::ptr::null());
+        // The capture pinned the pointer to the centre; give back the place it had before it, so a
+        // menu or a lost focus does not show the cursor in the middle of the game.
+        if let Some((x, y)) = SAVED_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            SetCursorPos(x, y);
+        }
     }
 }
 
@@ -2807,6 +2831,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
         if !prev {
+            // Where the pointer is now is the last place it was the user's own: the clip below
+            // pins it to the centre, and `os_unclip` puts it back there when the capture ends.
+            save_cursor_before_capture();
             os_clip_center(hwnd);
             hide_cursor_on_this_thread(target);
             if prev_hwnd != 0 && prev_hwnd != target && hidden_here != prev_hwnd {
