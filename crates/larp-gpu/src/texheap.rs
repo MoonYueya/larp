@@ -445,10 +445,15 @@ const PREBUILD_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// What the worker's block creations took since the last call, and the longest: `[calls, ns,
 /// most]`. It says whether the worker itself ever waits on a pool's lock (the title's thread does).
 static PREBUILD_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+/// The shortest pre-build since the last line (`u64::MAX`: none yet).
+static PREBUILD_LEAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// What the pre-build's own block creations took since the last call.
-pub(crate) fn take_prebuild_time() -> [u64; 3] {
-    PREBUILD_TIME.take()
+/// What the pre-build's own block creations took since the last call: `[calls, ns, most]` and the
+/// least.
+pub(crate) fn take_prebuild_time() -> ([u64; 3], u64) {
+    let taken = PREBUILD_TIME.take();
+    let least = PREBUILD_LEAST.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    (taken, if taken[0] == 0 { 0 } else { least })
 }
 
 /// Blocks the pre-build made and requests it did not serve (a budget that said no, or a pool
@@ -529,7 +534,9 @@ fn start_prebuild_worker() -> Option<std::sync::mpsc::SyncSender<u32>> {
                         let hr = unsafe {
                             larp_d3d12ma_prebuild(heaps as *mut c_void, pool, seed, &mut out, &mut made)
                         };
-                        PREBUILD_TIME.add(began.elapsed().as_nanos() as u64);
+                        let spent = began.elapsed().as_nanos() as u64;
+                        PREBUILD_TIME.add(spent);
+                        PREBUILD_LEAST.fetch_min(spent, std::sync::atomic::Ordering::Relaxed);
                         if hr.is_ok() && made != 0 && !out.is_null() {
                             if let Some(i) = seeds.iter().position(|s| s.0 == pool) {
                                 let Seed(_, old) = seeds.swap_remove(i);
