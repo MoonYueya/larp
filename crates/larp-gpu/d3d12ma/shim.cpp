@@ -184,12 +184,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             *how = 1;
         }
         pool->GetStatistics(&after);
-        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) {
-            *how |= 8;
-            // Which pool ran out, for the layer's pre-build of the next block there (`how` bits
-            // 16-23: the pool's index plus one).
-            *how |= (pool_index + 1) << 16;
-        }
+        // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
+        // layer's pre-build watches that pool's free space.
+        *how |= (pool_index + 1) << 16;
+        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
     }
     if (FAILED(hr)) return hr;
     auto placed_began = std::chrono::steady_clock::now();
@@ -385,4 +383,16 @@ extern "C" HRESULT larp_d3d12ma_prebuild(Heaps* heaps, UINT32 pool, UINT64 seed,
 
 extern "C" void larp_d3d12ma_prebuild_release(D3D12MA::Allocation* seed) {
     if (seed) seed->Release();
+}
+
+// The free space of pool `pool` (0-2): its blocks' bytes less what is taken from them. A pass over
+// the pool's heaps, for the layer's low-water check before a placement.
+extern "C" void larp_d3d12ma_pool_free(Heaps* heaps, UINT32 pool, UINT64* free_bytes) {
+    *free_bytes = 0;
+    if (pool > 2) return;
+    D3D12MA::Pool* p = heaps->pools[pool];
+    if (!p) return;
+    D3D12MA::Statistics s = {};
+    p->GetStatistics(&s);
+    *free_bytes = s.BlockBytes - s.AllocationBytes;
 }
