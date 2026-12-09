@@ -1956,6 +1956,12 @@ fn slow_line(frames: f64) {
     }
     if let Some(s) = site_line("host textures placed", place, frames) {
         parts.push(format!("{s}, {heaps} of them made a heap"));
+        let [failed, no_room_no_grow] = crate::texheap::take_failed();
+        if failed > 0 || no_room_no_grow > 0 {
+            parts.push(format!(
+                "of them {failed} found no room in any heap, {no_room_no_grow} while the budget said no heap"
+            ));
+        }
         if let Some([ns, size, alloc, made, grew, how, grow]) = crate::texheap::take_slowest() {
             let ms = |ns: u64| ns as f64 / 1e6;
             parts.push(format!(

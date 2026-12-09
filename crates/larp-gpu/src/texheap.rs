@@ -110,6 +110,38 @@ pub(crate) fn take_slow() -> ([u64; 3], u64) {
 /// and on which thread and frame.
 const SLOW_PLACING: u64 = 10_000_000;
 
+/// Placements that found no room in any heap (they are the ones a budget
+/// rule turning growth off would make committed): counted, probe only.
+static PLACE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Placements that found no room while the budget said no heap may be made
+/// (`how` 1: the shim's forced retry then made one anyway). This is the
+/// count of textures a rule honouring `may_grow` would commit instead:
+/// probe only.
+static NO_ROOM_NO_GROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Placements that found no room since the last call, and of them those that
+/// found none while the budget said no heap: `[failed, no room and no grow]`.
+pub(crate) fn take_failed() -> [u64; 2] {
+    [
+        PLACE_FAILED.swap(0, std::sync::atomic::Ordering::Relaxed),
+        NO_ROOM_NO_GROW.swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
+/// The calling thread's id (`GetCurrentThreadId`), for a slow placement's
+/// line: the title's threads carry no Rust thread name.
+fn thread_id() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: a plain query of the calling thread.
+    unsafe {
+        windows::Win32::System::Threading::GetCurrentThreadId()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// What the longest placement of the last line took, and how it went: the
 /// nanoseconds of the device's size answers, of the allocator's
 /// `AllocateMemory` (a heap made included) and of the placed texture's
@@ -400,6 +432,10 @@ pub(crate) fn texture(
     if made.is_ok() && how & 8 != 0 {
         HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if how & 1 != 0 {
+        // The shim's forced retry: no room, and the budget had said no heap.
+        NO_ROOM_NO_GROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     note_slowest(took, parts, how, grow);
     if took >= SLOW_PLACING {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -420,7 +456,7 @@ pub(crate) fn texture(
                 how,
                 grow,
                 frame = crate::frame::current(),
-                thread = ?std::thread::current().name(),
+                tid = thread_id(),
                 in_frame_ms,
                 last_frame_ms,
                 "placed textures: a placement took long (said 64 times at most)"
@@ -428,6 +464,7 @@ pub(crate) fn texture(
         }
     }
     if made.is_err() || texture.is_null() {
+        PLACE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
