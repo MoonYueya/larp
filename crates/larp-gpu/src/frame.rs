@@ -84,6 +84,33 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// The origin event's clock, for the diagnostic of what a long placement fell
+/// into: when the frame it was made in began, and the one before (nanoseconds
+/// since the first origin), and the number of frames that have begun.
+static ORIGIN_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static THIS_ORIGIN: AtomicU64 = AtomicU64::new(0);
+static LAST_ORIGIN: AtomicU64 = AtomicU64::new(0);
+
+/// The frame this call is in and the one before it, as `[this frame's start,
+/// the last frame's start, frames begun]` in nanoseconds since the first
+/// origin. `None` before the title has begun a frame. For a slow placement's
+/// line: it says whether the placement was the frame's long part and what the
+/// frame before it looked like.
+pub(crate) fn origins() -> Option<[u64; 3]> {
+    ORIGIN_START.get()?;
+    let this = THIS_ORIGIN.load(Ordering::Relaxed);
+    if this == 0 {
+        return None;
+    }
+    Some([this, LAST_ORIGIN.load(Ordering::Relaxed), current()])
+}
+
+/// The origin clock now, in nanoseconds since the first origin: with
+/// [`origins`], how far into its frame a placement happened.
+pub(crate) fn origin_now_ns() -> Option<u64> {
+    Some(ORIGIN_START.get()?.elapsed().as_nanos() as u64)
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -165,6 +192,9 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = ORIGIN_START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+        LAST_ORIGIN.store(THIS_ORIGIN.load(Ordering::Relaxed), Ordering::Relaxed);
+        THIS_ORIGIN.store(now, Ordering::Relaxed);
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();

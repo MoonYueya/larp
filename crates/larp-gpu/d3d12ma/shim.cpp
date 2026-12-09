@@ -1,4 +1,4 @@
-// The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
+﻿// The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
 // released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
@@ -22,6 +22,14 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+
+#include <chrono>
+
+// The parts of a placement the layer reports for its slow line: where a placement that took tens of
+// milliseconds went. Zero when the caller asked for none.
+static UINT64 ns_since(std::chrono::steady_clock::time_point began) {
+    return (UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count();
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -133,11 +141,12 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 }
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
-// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small` — or of the
+// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small` 鈥?or of the
 // compaction pool of that class with `compact`; `how` as `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, BOOL compact,
-                     D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture, UINT32* how) {
+                     D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture, UINT32* how,
+                     UINT64* parts) {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -164,17 +173,23 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         // counts (`how` bit 8) to tell a streaming burst's cost from a placement into a heap there.
         D3D12MA::Statistics before = {}, after = {};
         pool->GetStatistics(&before);
+        auto alloc_began = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        if (parts) parts[1] += ns_since(alloc_began);
         if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            alloc_began = std::chrono::steady_clock::now();
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            if (parts) parts[1] += ns_since(alloc_began);
             *how = 1;
         }
         pool->GetStatistics(&after);
         if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
     }
     if (FAILED(hr)) return hr;
+    auto placed_began = std::chrono::steady_clock::now();
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (parts) parts[2] += ns_since(placed_began);
     if (SUCCEEDED(hr)) {
         // Where the texture lies, for the layer's sweep over its heaps (`larp_d3d12ma_texture_info`).
         PlacedInfo placed = { piece->GetHeap(), piece->GetSize(), piece->GetOffset(), pool_index, compact ? 1u : 0u };
@@ -198,25 +213,30 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           UINT64* bytes, UINT32* how, UINT64* saved, UINT64* parts) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
+    if (parts) parts[0] = parts[1] = parts[2] = 0;
     D3D12_RESOURCE_DESC desc = *asked;
+    auto began = std::chrono::steady_clock::now();
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    if (parts) parts[0] += ns_since(began);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
+        if (parts) parts[0] = ns_since(began);
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, FALSE, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, FALSE, state, grow, texture, how, parts))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
         }
         desc.Alignment = 0;
     }
+    if (parts) parts[0] = ns_since(began);
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, FALSE, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, FALSE, state, grow, texture, how, parts);
 }
 
 // A texture of `asked` in `state` placed in a compaction pool's heap (`heaps->compact`): a texture
@@ -235,7 +255,7 @@ extern "C" HRESULT larp_d3d12ma_texture_compact(Heaps* heaps, ID3D12Device* devi
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, TRUE, state, TRUE, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, TRUE, state, TRUE, texture, how, nullptr))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -243,7 +263,7 @@ extern "C" HRESULT larp_d3d12ma_texture_compact(Heaps* heaps, ID3D12Device* devi
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, TRUE, state, TRUE, texture, how);
+    return place(heaps, device, &desc, &whole, false, TRUE, state, TRUE, texture, how, nullptr);
 }
 
 // Where a placed texture lies: its heap (a block of a pool, or its own), its size in it, the pool
