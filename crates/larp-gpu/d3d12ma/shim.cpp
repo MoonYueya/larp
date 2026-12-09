@@ -168,11 +168,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = pool;
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        // Whether this placement makes a heap: the pools of a fixed heap size make one only when
-        // no block there has room, and that `CreateHeap` is the synchronous kernel work the layer
-        // counts (`how` bit 8) to tell a streaming burst's cost from a placement into a heap there.
+        // The statistics walk every block of the pool: reported apart (`parts[3]`) so a long
+        // placement says whether the time was them.
         D3D12MA::Statistics before = {}, after = {};
+        auto before_began = std::chrono::steady_clock::now();
         pool->GetStatistics(&before);
+        if (parts) parts[3] += ns_since(before_began);
         auto alloc_began = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (parts) parts[1] += ns_since(alloc_began);
@@ -183,7 +184,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             if (parts) parts[1] += ns_since(alloc_began);
             *how = 1;
         }
+        auto after_began = std::chrono::steady_clock::now();
         pool->GetStatistics(&after);
+        if (parts) parts[3] += ns_since(after_began);
+        // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
+        // layer's pre-build watches that pool's free space.
+        *how |= (pool_index + 1) << 16;
+        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
         // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
         // layer's pre-build watches that pool's free space.
         *how |= (pool_index + 1) << 16;
@@ -196,8 +203,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     if (SUCCEEDED(hr)) {
         // Where the texture lies, for the layer's sweep over its heaps (`larp_d3d12ma_texture_info`).
         PlacedInfo placed = { piece->GetHeap(), piece->GetSize(), piece->GetOffset(), pool_index, compact ? 1u : 0u };
+        auto private_began = std::chrono::steady_clock::now();
         (*texture)->SetPrivateData(PIECE_INFO, sizeof(placed), &placed);
         hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+        if (parts) parts[4] += ns_since(private_began);
     }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
@@ -220,7 +229,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *texture = nullptr;
     *how = 0;
     *saved = 0;
-    if (parts) parts[0] = parts[1] = parts[2] = 0;
+    if (parts) parts[0] = parts[1] = parts[2] = parts[3] = parts[4] = 0;
     D3D12_RESOURCE_DESC desc = *asked;
     auto began = std::chrono::steady_clock::now();
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
