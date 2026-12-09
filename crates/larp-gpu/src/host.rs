@@ -1847,11 +1847,29 @@ static COPY_CARD_POOL_TIME: [crate::cardmem::Timed; POOL_N] =
 static COPY_CARD_POOL_MOST: [std::sync::atomic::AtomicU64; POOL_N] =
     [const { std::sync::atomic::AtomicU64::new(0) }; POOL_N];
 
+/// [`COPY_PC_TIME`] by the pool that asked, and the largest buffer each asked
+/// for: a slow host copy named by pool and size, to tell a big title buffer
+/// from a small one under commit pressure.
+static COPY_PC_POOL_TIME: [crate::cardmem::Timed; POOL_N] =
+    [const { crate::cardmem::Timed::new() }; POOL_N];
+static COPY_PC_POOL_MOST: [std::sync::atomic::AtomicU64; POOL_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; POOL_N];
+/// Slow PC copies said so far ([`Host::shared_buffer`]'s line), bounded.
+static SLOW_PC_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A buffer placed in a heap of ours instead of committed (`crate::heaps`,
 /// `Kind::Card`), whose kernel allocation it does not need: the time it took
 /// and how many.
 static PLACED_CARD_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
 static PLACED_CARD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes a card copy placed in a shared heap ([`crate::ownedslab`]) for the
+/// always-on line: the same site as [`PLACED_CARD_TIME`], which the heaps'
+/// own buffers feed.
+pub(crate) fn note_placed_card(ns: u64) {
+    PLACED_CARD_TIME.add(ns);
+    PLACED_CARD_N.fetch_add(1, Ordering::Relaxed);
+}
 
 /// What [`Host::uav_buffer`]'s committed buffers took since the last call:
 /// the card's and the PC's, each `[calls, ns, most]` with how many were made.
@@ -1870,6 +1888,19 @@ pub(crate) fn take_card_pools() -> Vec<(Pool, [u64; 3], u64)> {
         .filter_map(|&pool| {
             let t = COPY_CARD_POOL_TIME[pool as usize].take();
             let most = COPY_CARD_POOL_MOST[pool as usize].swap(0, Ordering::Relaxed);
+            (t[0] > 0).then_some((pool, t, most))
+        })
+        .collect()
+}
+
+/// What the PC-side committed buffers took since the last call, by pool:
+/// `(pool, [calls, ns, most], most bytes asked for)`.
+pub(crate) fn take_copy_pools_pc() -> Vec<(Pool, [u64; 3], u64)> {
+    crate::hostmem::POOLS
+        .iter()
+        .filter_map(|&pool| {
+            let t = COPY_PC_POOL_TIME[pool as usize].take();
+            let most = COPY_PC_POOL_MOST[pool as usize].swap(0, Ordering::Relaxed);
             (t[0] > 0).then_some((pool, t, most))
         })
         .collect()
@@ -1954,6 +1985,11 @@ fn slow_line(frames: f64) {
     }
     if let Some(s) = site_line("host copies made in the PC's memory", copies_pc, frames) {
         parts.push(format!("{s}, {made_pc} made"));
+    }
+    for (pool, t, most) in take_copy_pools_pc() {
+        if let Some(s) = site_line(&format!("host copies in the PC's memory for {}", pool.name()), t, frames) {
+            parts.push(format!("{s}, {} KiB asked at most", most >> 10));
+        }
     }
     let (placed_card, placed_card_n) = take_card_placed();
     if let Some(s) = site_line("card buffers placed in a heap of ours", placed_card, frames) {
@@ -13404,7 +13440,7 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                let (b, d) = host()?.shared_zeroed(Pool::Bind, 256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -13461,7 +13497,20 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let host = host()?;
+        // Small and one per list: a piece of a heap of ours, as the indirect
+        // arguments are. A committed 256-byte buffer took 12-85 ms in a
+        // streaming burst on 2026-12-09 (system commit pressure), and the
+        // card's copy stalled the same way (23.9 ms).
+        let buffer = crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            Pool::Bind,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .or_else(|| host.uav_buffer(Pool::Bind, 256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -18159,7 +18208,22 @@ impl Host {
         self.shared_buffer(pool, size)
     }
 
-    /// A buffer in system memory the CPU maps and shaders read and write,
+    /// [`Host::shared_buffer`] for a small buffer whose first read expects
+    /// zeros (a list's budget words): placed in a heap of ours and zeroed
+    /// here - a heap piece is not zeroed - else committed. Small enough that
+    /// the write is nothing; a committed one stalled 12-85 ms in a streaming
+    /// burst on 2026-12-09.
+    #[track_caller]
+    pub(crate) fn shared_zeroed(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if size <= 4096
+            && let Some((buffer, data)) = self.shared_scratch(pool, size)
+        {
+            // SAFETY: the buffer's own mapped bytes, `size` of them.
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+            return Some((buffer, data));
+        }
+        self.shared_buffer(pool, size)
+    }
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     ///
     /// Committed: this is the title's memory copies, vertex data, bind
@@ -18224,7 +18288,18 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        COPY_PC_TIME.add(began.elapsed().as_nanos() as u64);
+        let ns = began.elapsed().as_nanos() as u64;
+        COPY_PC_TIME.add(ns);
+        COPY_PC_POOL_TIME[pool as usize].add(ns);
+        COPY_PC_POOL_MOST[pool as usize].fetch_max(size, Ordering::Relaxed);
+        if ns >= 8_000_000 && SLOW_PC_SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+            tracing::info!(
+                pool = pool.name(),
+                size,
+                ms = ns as f64 / 1e6,
+                "host copy: a PC buffer took long to make (said for the first 64 over 8 ms)"
+            );
+        }
         match made {
             Ok(()) => {
                 COPIES_PC.fetch_add(1, Ordering::Relaxed);

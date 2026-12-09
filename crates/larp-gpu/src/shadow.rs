@@ -293,7 +293,13 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+///
+/// It is placed in a fresh, zeroed range of a shared heap
+/// ([`crate::ownedslab`]) where one is to be had - the call that makes a
+/// committed buffer stalled 66-120 ms in streaming bursts on 2026-12-09 -
+/// and committed only where the slab refuses. A fresh range is zeroed as a
+/// committed buffer is. The place goes back with the copy.
+fn card_for(size: u64) -> Option<(ID3D12Resource, Option<crate::ownedslab::Placed>)> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
@@ -317,11 +323,20 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
+    let began = std::time::Instant::now();
+    if let Some((heap, offset, placed)) = crate::ownedslab::place(size)
+        && let Some(buffer) = host
+            .owned_title_buffer(size, Some((&heap, offset)))
+            .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+    {
+        crate::host::note_placed_card(began.elapsed().as_nanos() as u64);
+        return Some((buffer, Some(placed)));
+    }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
-    buffer
+    buffer.map(|buffer| (buffer, None))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -2243,13 +2258,27 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // Placed in a fresh, zeroed range of a shared heap where one is to
+        // be had, as `card_for`'s copy is: the kernel commit it replaces
+        // stalled tens of milliseconds in streaming bursts (2026-12-09).
+        let began = std::time::Instant::now();
+        let (buffer, slab) = if let Some((heap, offset, placed)) = crate::ownedslab::place(size)
+            && let Some(buffer) = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+        {
+            crate::host::note_placed_card(began.elapsed().as_nanos() as u64);
+            (buffer, Some(placed))
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None)
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4805,8 +4834,8 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match card_for(size) {
-        Some(on_card) => {
+    let (buffer, card, slab) = match card_for(size) {
+        Some((on_card, slab)) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
             let card = Card {
@@ -4816,9 +4845,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 sent: Mutex::default(),
                 size,
             };
-            (on_card, Some(card))
+            (on_card, Some(card), slab)
         }
-        None => (buffer, None),
+        None => (buffer, None, None),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4833,6 +4862,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
 }
 
