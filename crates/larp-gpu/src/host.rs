@@ -2008,15 +2008,17 @@ fn slow_line(frames: f64) {
                 "of them {failed} found no room in any heap, {no_room_no_grow} while the budget said no heap"
             ));
         }
-        if let Some([ns, size, alloc, made, grew, how, grow]) = crate::texheap::take_slowest() {
+        if let Some([ns, size, alloc, made, stats, private, grew, how, grow]) = crate::texheap::take_slowest() {
             let ms = |ns: u64| ns as f64 / 1e6;
             parts.push(format!(
                 "the longest of them: {:.3} ms ({} the device's size answers, {} the allocation, {} the placed \
-                 texture; how {how}, grow {grow}{})",
+                 texture, {} the pool's statistics, {} the private data; how {how}, grow {grow}{})",
                 ns as f64 / 1e6,
                 ms(size),
                 ms(alloc),
                 ms(made),
+                ms(stats),
+                ms(private),
                 if grew != 0 { ", a heap made" } else { "" }
             ));
         }

@@ -174,23 +174,34 @@ fn thread_id() -> u32 {
 /// `AllocateMemory` (a heap made included) and of the placed texture's
 /// making, then `[ns, size ns, alloc ns, placed ns, made a heap, how, grow]`.
 /// Written by whichever placement takes longest; cleared by [`take_slow`].
-static SLOWEST: std::sync::Mutex<Option<[u64; 7]>> = std::sync::Mutex::new(None);
+static SLOWEST: std::sync::Mutex<Option<[u64; 9]>> = std::sync::Mutex::new(None);
 
 /// The longest placement of the last line, if there was one: `[ns, size ns,
-/// alloc ns, placed ns, made a heap, how, grow]`.
-pub(crate) fn take_slowest() -> Option<[u64; 7]> {
+/// alloc ns, placed ns, stats ns, private ns, made a heap, how, grow]`.
+pub(crate) fn take_slowest() -> Option<[u64; 9]> {
     SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// A placement of `ns` nanoseconds, of which `parts` (the size answers, the
-/// allocation, the placed texture's making), `how` and `grow` as
-/// `larp_d3d12ma_texture`'s: kept when it took longer than the last one kept.
-fn note_slowest(ns: u64, parts: [u64; 3], how: u32, grow: bool) {
+/// allocation, the placed texture's making, the pool's statistics, the
+/// private data), `how` and `grow` as `larp_d3d12ma_texture`'s: kept when it
+/// took longer than the last one kept.
+fn note_slowest(ns: u64, parts: [u64; 5], how: u32, grow: bool) {
     let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
     if slowest.is_some_and(|[most, ..]| most >= ns) {
         return;
     }
-    *slowest = Some([ns, parts[0], parts[1], parts[2], u64::from(how & 8 != 0), u64::from(how), u64::from(grow)]);
+    *slowest = Some([
+        ns,
+        parts[0],
+        parts[1],
+        parts[2],
+        parts[3],
+        parts[4],
+        u64::from(how & 8 != 0),
+        u64::from(how),
+        u64::from(grow),
+    ]);
 }
 
 /// Where each placed texture the layer owns lies: the heap of its piece (a
@@ -620,7 +631,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let mut parts = [0u64; 3];
+    let mut parts = [0u64; 5];
     let grow = crate::cardmem::may_grow(BLOCK);
     let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -675,7 +686,9 @@ pub(crate) fn texture(
             let gap = took
                 .saturating_sub(parts[0])
                 .saturating_sub(parts[1])
-                .saturating_sub(parts[2]);
+                .saturating_sub(parts[2])
+                .saturating_sub(parts[3])
+                .saturating_sub(parts[4]);
             let wall = entered.elapsed().as_nanos() as u64;
             tracing::info!(
                 ms = took as f64 / 1e6,
