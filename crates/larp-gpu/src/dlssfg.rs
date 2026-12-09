@@ -1483,20 +1483,39 @@ impl Presenting {
     /// [`pacer`] shows it, out of this lock, so a present that waits for the
     /// screen's refresh does not hold the title back).
     fn catch_up(&mut self) {
+        // A new present of the title's: the pictures that wait belong to the
+        // frame before it. Their own times are the step they were queued at;
+        // one still due is shown now, the rest go. A picture whose time has
+        // NOT passed must not be shown early: showing it at the present's
+        // instant is what put two pictures in one refresh period (the tearing
+        // and the stutter of 2026-12-08 15:51) whenever the title's frames
+        // ran long enough that the generated ones were still in the future.
         self.anchor = None;
+        let now = Instant::now();
         let waiting = std::mem::take(&mut self.waiting);
         let mut kept = false;
-        for (_, shown) in waiting {
+        let mut due = Vec::new();
+        for (at, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
+                    // Due already: show it as it was timed, not later.
+                    if at <= now {
+                        due.push((at, shown));
+                    } else {
+                        DROPPED.fetch_add(1, Relaxed);
+                    }
                 }
                 Shown::Kept => kept = true,
             }
         }
         if kept {
             LATE.fetch_add(1, Relaxed);
-            self.waiting.push_front((Instant::now(), Shown::Kept));
+            // The title's own picture is the newest there is, and it is due
+            // now; it goes after whatever was already due, never before it.
+            due.push((now, Shown::Kept));
+        }
+        for entry in due.into_iter().rev() {
+            self.waiting.push_front(entry);
         }
     }
 

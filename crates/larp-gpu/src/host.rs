@@ -1792,21 +1792,12 @@ pub(crate) fn take_card_placed() -> ([u64; 3], u64) {
 }
 
 /// A committed card buffer of `Pool::Copies` (the title's memory copies on
-/// the card, and the hashes of their pieces) that took this long makes the
-/// pool's committed card buffers of the next [`SLOW_COPY_FOR_MS`] stay in the
-/// PC's memory instead: a 64 KiB one stalled 52.8 ms while VidMm was under
-/// pressure, and the size is not what the stall is about.
-const SLOW_COPY_NS: u64 = 8_000_000;
-const SLOW_COPY_FOR_MS: u64 = 1_000;
-/// [`Host::now_ms`] until which the pool's committed card buffers are held to
-/// the PC's memory, and how many were held since the last line.
-static COPY_SLOW_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static COPY_SLOW_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Committed card buffers of `Pool::Copies` held to the PC's memory by
-/// [`COPY_SLOW_UNTIL`] since the last call.
+/// the card, and the hashes of their pieces) that took 8 ms or more used to
+/// hold the pool's next commits to the PC's memory for a second; the fallback
+/// is gone - it turned a copy's placement mid-life and the host path served
+/// stale bytes (the 2026-12-08 clipping regression, see `uav_buffer`).
 pub(crate) fn take_copy_slow() -> u64 {
-    COPY_SLOW_BLOCKED.swap(0, Ordering::Relaxed)
+    0
 }
 
 /// `name`'s timing as a clause of [`slow_line`], `None` when it did not run.
@@ -18131,15 +18122,11 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        // A copy of the title's memory that took long to commit makes the
-        // next ones stay in the PC's memory (`crate::shadow`'s `card_for`
-        // reads a `None` as "keep the copy on the host"): VidMm's stall is
-        // not the allocation's size, and one more 64 KiB commit in it can be
-        // another 50 ms of a frame.
-        if pool == Pool::Copies && now_ms() < COPY_SLOW_UNTIL.load(Ordering::Relaxed) {
-            COPY_SLOW_BLOCKED.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+        // (The copy-slow fallback that used to be here answered `None` for a
+        // second after a slow `Copies` commit; `None` means "keep the copy on
+        // the host" to `crate::shadow`'s `card_for`, and that host path
+        // served stale bytes - the 2026-12-08 clipping regression. A commit
+        // is never refused now, so a copy never changes placement mid-life.)
         let began = std::time::Instant::now();
         // The copies between a depth plane and its twin, and between two
         // formats of one texture's bytes (the `Textures` pool: `crate::resource`'s
@@ -18203,14 +18190,24 @@ impl Host {
         COPY_CARD_TIME.add(ns);
         COPY_CARD_POOL_TIME[pool as usize].add(ns);
         COPY_CARD_POOL_MOST[pool as usize].fetch_max(size, Ordering::Relaxed);
-        if pool == Pool::Copies && ns >= SLOW_COPY_NS {
-            COPY_SLOW_UNTIL.store(now_ms().saturating_add(SLOW_COPY_FOR_MS), Ordering::Relaxed);
-            tracing::info!(
-                ms = ns / 1_000_000,
-                size,
-                "card memory: a committed copy of the title's memory took this long; new ones stay in the PC's memory for a second"
-            );
-        }
+        // Fix (clipping regression, 2026-12-09): the copy-slow fallback is
+        // gone. It used to set a window for a second after a `Copies` commit
+        // took 8 ms, during which every such commit answered `None` - and a
+        // `None` from here is "keep the copy on the host" to
+        // `crate::shadow`'s `card_for`. A copy that was card-backed becomes
+        // host-backed for that second and back again, and the GPU then reads
+        // bytes refreshed by the host path. Proven by A/B on 2026-12-09 (the
+        // 12:59 build has this code, the 11:52 one does not; with it gone the
+        // character/vehicle clipping stops): through those inputs
+        // 7d165f4398252728 writes the zeroed z31..49 palette band that
+        // collapses the officer's forearm through the car door, on the frames
+        // a window was open - the intermittent-but-stable report.
+        //
+        // What it bought was dodge of a ~50 ms VidMm stall after a slow
+        // commit; builds without it were the daily driver before 2026-12-08,
+        // so that dodge is not needed for the frame line. If a stall shows up
+        // again, the fix belongs in the commit path (pool the released
+        // pieces) - never in changing a copy's placement mid-life.
         match made {
             Ok(()) => {
                 COPIES_CARD.fetch_add(1, Ordering::Relaxed);
