@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <mutex>
+#include <unordered_set>
 
 // The parts of a placement the layer reports for its slow line: where a placement that took tens of
 // milliseconds went. Zero when the caller asked for none.
@@ -44,13 +45,42 @@ struct PoolStats {
     std::chrono::steady_clock::time_point at = {};
     bool ever = false;
     UINT64 blocks_at_refresh = 0;
+    // The heaps of the pool's blocks this shim has already seen a piece in: a piece whose heap is
+    // not here came from a block made just now, which is what `how` bit 8 means. O(1) a placement,
+    // where asking the pool would walk every block.
+    std::unordered_set<const void*> heaps;
 };
 static PoolStats g_pool_stats[6];
+
+/// Whether `heap` is one this pool's pieces were seen in before; inserts it when it is not. `true`
+/// means the piece came from a block made just now.
+static bool first_piece_in(UINT32 slot, const void* heap) {
+    if (slot > 5 || !heap) return false;
+    PoolStats& c = g_pool_stats[slot];
+    std::lock_guard<std::mutex> held(c.lock);
+    // A heap's address can be taken again by a later block after its own was released. The set is
+    // bounded so a long run does not grow it: past the cap it is cleared, and the first piece of
+    // each live block then counts as new once (a stale `how` bit 8, not a wrong placement).
+    if (c.heaps.size() >= 4096) c.heaps.clear();
+    return c.heaps.insert(heap).second;
+}
+
+// Forces the cache of `slot` to be read again at the next ask: called where the pool's block list
+// just changed (a block made here or by the pre-build), so a stale "low on free space" reading does
+// not make every placement of the next 50 ms ask for a block that is already there.
+static void pool_stats_invalidate(UINT32 slot) {
+    if (slot > 5) return;
+    PoolStats& c = g_pool_stats[slot];
+    std::lock_guard<std::mutex> held(c.lock);
+    c.at = {};
+    c.ever = true; // still cached, just old: the next ask refreshes and sees the growth
+}
 
 // The statistics of `pool` (a pool of `heaps->pools` or `heaps->compact`; `slot` 0-5 picks the
 // cache), refreshed when the cache is older than `STATS_EVERY_NS` (or never read). `refresh_ns`
 // takes the time the walk took when this call refreshed (0 when reused), for the caller's
-// `parts[3]`; `grew` says the refresh found more blocks than the one before it.
+// `parts[3]`; `grew` says **this call's refresh** found more blocks than the one before it — only
+// that call may set `how` bit 8, or a placement in the same 50 ms would inherit it.
 static D3D12MA::Statistics pool_stats(D3D12MA::Pool* pool, UINT32 slot, UINT64* refresh_ns, bool* grew) {
     *refresh_ns = 0;
     *grew = false;
@@ -208,14 +238,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = pool;
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        // The pools' statistics are cached for `STATS_EVERY_NS`: the walk over every block and
-        // allocation cost a placement 291-362 ms on a busy pool, and nothing here needs it fresher
-        // (the `how` bit 8 count is diagnostic; the pre-build's low-water mark is frame-level).
-        UINT64 refresh = 0;
-        bool grew = false;
+        // The pools' statistics are not read here at all: the walk over every block and allocation
+        // cost a placement 291-362 ms on a busy pool. Whether a block was made is answered O(1) by
+        // the heap the piece lies in (below); the pre-build's low-water mark reads the cache.
         const UINT32 slot = pool_index + (compact ? 3 : 0);
-        D3D12MA::Statistics before = pool_stats(pool, slot, &refresh, &grew);
-        if (parts) parts[3] += refresh;
         auto alloc_began = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (parts) parts[1] += ns_since(alloc_began);
@@ -224,19 +250,21 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             alloc_began = std::chrono::steady_clock::now();
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             if (parts) parts[1] += ns_since(alloc_began);
-            *how = 1;
+            // No block had room (the first ask said so) and the retry was allowed one: a block was
+            // made.
+            *how = 1 | 8;
+            pool_stats_invalidate(slot);
         }
-        D3D12MA::Statistics after = pool_stats(pool, slot, &refresh, &grew);
-        if (parts) parts[3] += refresh;
         // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
         // layer's pre-build watches that pool's free space.
         *how |= (pool_index + 1) << 16;
-        // A block made since the last refresh: the cached count is all a placement may look at.
-        if (SUCCEEDED(hr) && (grew || after.BlockCount > before.BlockCount)) *how |= 8;
-        // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
-        // layer's pre-build watches that pool's free space.
-        *how |= (pool_index + 1) << 16;
-        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
+        // A piece in a heap this pool has not seen before came from a block made just now. This is
+        // the only placement that sees that heap for the first time, so bit 8 is not inherited by
+        // the placements of the next 50 ms (one run: 9,983 pre-build requests, 43 served).
+        if (SUCCEEDED(hr) && first_piece_in(slot, piece->GetHeap())) {
+            *how |= 8;
+            pool_stats_invalidate(slot);
+        }
     }
     if (FAILED(hr)) return hr;
     auto placed_began = std::chrono::steady_clock::now();
@@ -427,7 +455,11 @@ extern "C" HRESULT larp_d3d12ma_prebuild(Heaps* heaps, UINT32 pool, UINT64 seed,
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
     p->GetStatistics(&after);
     if (FAILED(hr)) return hr;
-    if (after.BlockCount > before.BlockCount) *made = 1;
+    if (after.BlockCount > before.BlockCount) {
+        *made = 1;
+        // The pool's cached free space is stale now: a placement must see the block this made.
+        pool_stats_invalidate(pool);
+    }
     *out = piece;
     return S_OK;
 }
