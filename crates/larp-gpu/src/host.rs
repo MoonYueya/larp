@@ -1103,8 +1103,14 @@ pub(crate) fn copy_line(frames: f64) {
     );
 }
 
-/// A retired object, dropped on whatever thread finishes the submission.
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
+/// A retired object, dropped on whatever thread finishes the submission, with the type of what it
+/// holds (for the line that says which drop took seconds).
+struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>, &'static str);
+impl Retired {
+    fn new<T: 'static>(object: T) -> Self {
+        Self(Box::new(object), std::any::type_name::<T>())
+    }
+}
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
@@ -1205,7 +1211,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
-/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// 147 MB of RAM resident 鈥?commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1614,7 +1620,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_retired.push((last_token, Retired(Box::new(object))));
+            win.pending_retired.push((last_token, Retired::new(object)));
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -1630,7 +1636,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.push((started, Retired::new(object)));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1642,7 +1648,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free 鈥?
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
@@ -1760,7 +1766,15 @@ fn retire_tx() -> Option<&'static std::sync::mpsc::SyncSender<u64>> {
                         }
                         let began = std::time::Instant::now();
                         let objects = batch.len() as u64;
-                        drop(batch);
+                        // One at a time, so a single drop that takes seconds is named: the
+                        // batch's total says little without it (measured: 3.6 s in one window).
+                        for (_, Retired(object, kind)) in batch {
+                            let one = std::time::Instant::now();
+                            drop(object);
+                            let ns = one.elapsed().as_nanos() as u64;
+                            RETIRE_DROP.add(ns);
+                            RETIRE_DROP_SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).note(kind, ns);
+                        }
                         RETIRE_TIME.add(began.elapsed().as_nanos() as u64);
                         RETIRE_OBJECTS.fetch_add(objects, Ordering::Relaxed);
                     }
@@ -1807,6 +1821,37 @@ static BURY_RELEASE_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// `LARP_RETIRE_THREAD=0` keeps [`bury`]'s drop inline (the A/B arm).
 static RETIRE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
 static RETIRE_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What `larp-retire`'s single drops took (the same batch, one object at a time), and the type of
+/// the slowest since the last line: `[calls, ns, most]` and that type's name.
+static RETIRE_DROP: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static RETIRE_DROP_SLOWEST: std::sync::Mutex<SlowestDrop> = std::sync::Mutex::new(SlowestDrop::new());
+
+/// The slowest drop of the last line: its type's name and nanoseconds.
+struct SlowestDrop(&'static str, u64);
+
+impl SlowestDrop {
+    const fn new() -> Self {
+        SlowestDrop("", 0)
+    }
+
+    /// Keeps `ns` of `kind` when it took longer than the one kept.
+    fn note(&mut self, kind: &'static str, ns: u64) {
+        if ns > self.1 {
+            (self.0, self.1) = (kind, ns);
+        }
+    }
+}
+
+/// The slowest single drop of `larp-retire` since the last call, with its type: `[ns, name]` in
+/// the tuple's order.
+pub(crate) fn take_retire_drop() -> ([u64; 3], &'static str, u64) {
+    let took = RETIRE_DROP.take();
+    let mut slowest = RETIRE_DROP_SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (kind, ns) = (slowest.0, slowest.1);
+    *slowest = SlowestDrop::new();
+    (took, kind, ns)
+}
 /// The highest submission count whose retirements may be dropped. A higher
 /// watermark subsumes a lower one, so a wake lost to a full queue loses no
 /// work: the next drain reads the watermark again.
@@ -2072,6 +2117,15 @@ fn slow_line(frames: f64) {
     let (retire_thread, retired_thread) = take_retire_thread();
     if let Some(s) = site_line("retired objects dropped on larp-retire", retire_thread, frames) {
         parts.push(format!("{s}, {retired_thread} objects"));
+        let (drops, kind, ns) = take_retire_drop();
+        if drops[0] > 0 {
+            parts.push(format!(
+                "the longest single drop of them: {:.3} ms ({kind}, {} of them, {:.3} ms each)",
+                ns as f64 / 1e6,
+                drops[0],
+                drops[1] as f64 / 1e6 / drops[0] as f64
+            ));
+        }
     }
     let (remake_wait, remake_held, remakes) = crate::rt::take_remake_slots();
     if remakes > 0 {
@@ -9571,7 +9625,7 @@ impl Host {
                 // copy with shader writes does not make one more allocation
                 // of the graphics kernel's for its hashes. The piece waits
                 // for the submissions running at its release
-                // (`crate::heaps` `Piece::release` → `host::retire`).
+                // (`crate::heaps` `Piece::release` 鈫?`host::retire`).
                 let bytes = crate::shadow::card_hash_bytes(size);
                 let before = crate::heaps::buffer(
                     &self.device,
@@ -16417,9 +16471,9 @@ mod execute_own_retirement_tests {
         }
         {
             let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-            retired.push((2, Retired(Box::new(Mark(seen.clone(), 1)))));
-            retired.push((5, Retired(Box::new(Mark(seen.clone(), 2)))));
-            retired.push((7, Retired(Box::new(Mark(seen.clone(), 3)))));
+            retired.push((2, Retired::new(Mark(seen.clone(), 1))));
+            retired.push((5, Retired::new(Mark(seen.clone(), 2))));
+            retired.push((7, Retired::new(Mark(seen.clone(), 3))));
             RETIRED_QUEUED.fetch_add(3, Ordering::SeqCst);
         }
         let ready = take_retired_ready(5);
@@ -17462,7 +17516,7 @@ mod execute_own_retirement_tests {
         // before a preempted thread reaches `stamp_ready_retirements`.
         stamp_ready_retirements(
             80,
-            vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
+            vec![Retired::new(FlagOnDrop(Arc::clone(&dropped_retired)))],
             vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
         );
 
@@ -18518,7 +18572,7 @@ impl Host {
         // takes no allocation of the graphics kernel's for each, where a
         // committed one under 20 GB of process commit was the 249 ms call of a
         // streaming burst. The piece waits for the submissions running at its
-        // release (`crate::heaps` `Piece::release` → `host::retire`), so a list
+        // release (`crate::heaps` `Piece::release` 鈫?`host::retire`), so a list
         // that runs after the making never finds another's bytes. One larger
         // than a heap of ours, or with no heap to make, stays committed; so
         // does every other pool's (a title buffer's copy is read where nothing
