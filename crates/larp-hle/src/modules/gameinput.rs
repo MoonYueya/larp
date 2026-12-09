@@ -608,30 +608,29 @@ fn ring_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Diagnostics: F3 captures the next frame with its targets
-/// (`larp_gpu::capture::key`); F8, while the pass recorder is on
-/// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here. (F7 is the title's first-person
-/// toggle, so the capture key moved off it.)
+/// Diagnostics: F8 in one press captures the next frame with its targets
+/// (`larp_gpu::capture::key`) and, while the pass recorder is on
+/// (`larp_gpu::passrec`), starts or stops its continuous recording: one key
+/// captures a moment and records around it. The title is not given a key
+/// taken here. (F7 is the title's first-person toggle, so the capture key
+/// moved off it; F3 was this once and is the title's again.)
 #[cfg(feature = "diagnostics")]
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x72, 0x77];
-    static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on() && !larp_gpu::ring::enabled()];
+    const KEYS: [u8; 1] = [0x77];
+    static HELD: [std::sync::atomic::AtomicBool; 1] = [const { std::sync::atomic::AtomicBool::new(false) }; 1];
+    let records = larp_gpu::passrec::on() && !larp_gpu::ring::enabled();
     for (i, key) in KEYS.into_iter().enumerate() {
-        if !taken[i] {
-            continue;
-        }
         let held = keys.iter().any(|k| k.virtual_key == key);
         if HELD[i].swap(held, Ordering::Relaxed) != held && held {
-            if i == 0 {
-                larp_gpu::capture::key();
-            } else {
+            larp_gpu::capture::key();
+            if records {
                 larp_gpu::passrec::key();
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    if records {
+        keys.retain(|k| !KEYS.iter().any(|&key| k.virtual_key == key));
+    }
     keys
 }
 
