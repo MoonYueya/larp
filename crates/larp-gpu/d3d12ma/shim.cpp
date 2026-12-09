@@ -24,12 +24,52 @@
 #include "D3D12MemAlloc.h"
 
 #include <chrono>
+#include <mutex>
 
 // The parts of a placement the layer reports for its slow line: where a placement that took tens of
 // milliseconds went. Zero when the caller asked for none.
 static UINT64 ns_since(std::chrono::steady_clock::time_point began) {
     return (UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count();
 }
+
+// A pool's statistics, refreshed at most every `STATS_EVERY_NS`. `Pool::GetStatistics` walks every
+// block of the pool and every allocation in it, and takes the pool's read lock; measured on this
+// title, a placement into a pool with many blocks then took 291-362 ms, with the allocator's own
+// call a fraction of a millisecond. Nothing a placement needs is that precise: `how` bit 8 is a
+// diagnostic count, and the pre-build's low-water mark is a frame-level signal.
+static const UINT64 STATS_EVERY_NS = 50ull * 1000 * 1000;
+struct PoolStats {
+    std::mutex lock;
+    D3D12MA::Statistics stats = {};
+    std::chrono::steady_clock::time_point at = {};
+    bool ever = false;
+    UINT64 blocks_at_refresh = 0;
+};
+static PoolStats g_pool_stats[6];
+
+// The statistics of `pool` (a pool of `heaps->pools` or `heaps->compact`; `slot` 0-5 picks the
+// cache), refreshed when the cache is older than `STATS_EVERY_NS` (or never read). `refresh_ns`
+// takes the time the walk took when this call refreshed (0 when reused), for the caller's
+// `parts[3]`; `grew` says the refresh found more blocks than the one before it.
+static D3D12MA::Statistics pool_stats(D3D12MA::Pool* pool, UINT32 slot, UINT64* refresh_ns, bool* grew) {
+    *refresh_ns = 0;
+    *grew = false;
+    if (!pool || slot > 5) return {};
+    PoolStats& c = g_pool_stats[slot];
+    std::lock_guard<std::mutex> held(c.lock);
+    auto now = std::chrono::steady_clock::now();
+    if (!c.ever || (UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(now - c.at).count() >= STATS_EVERY_NS) {
+        auto began = now;
+        pool->GetStatistics(&c.stats);
+        *refresh_ns = ns_since(began);
+        *grew = c.ever && c.stats.BlockCount > c.blocks_at_refresh;
+        c.blocks_at_refresh = c.stats.BlockCount;
+        c.at = began;
+        c.ever = true;
+    }
+    return c.stats;
+}
+
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -168,12 +208,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = pool;
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        // The statistics walk every block of the pool: reported apart (`parts[3]`) so a long
-        // placement says whether the time was them.
-        D3D12MA::Statistics before = {}, after = {};
-        auto before_began = std::chrono::steady_clock::now();
-        pool->GetStatistics(&before);
-        if (parts) parts[3] += ns_since(before_began);
+        // The pools' statistics are cached for `STATS_EVERY_NS`: the walk over every block and
+        // allocation cost a placement 291-362 ms on a busy pool, and nothing here needs it fresher
+        // (the `how` bit 8 count is diagnostic; the pre-build's low-water mark is frame-level).
+        UINT64 refresh = 0;
+        bool grew = false;
+        const UINT32 slot = pool_index + (compact ? 3 : 0);
+        D3D12MA::Statistics before = pool_stats(pool, slot, &refresh, &grew);
+        if (parts) parts[3] += refresh;
         auto alloc_began = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (parts) parts[1] += ns_since(alloc_began);
@@ -184,13 +226,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             if (parts) parts[1] += ns_since(alloc_began);
             *how = 1;
         }
-        auto after_began = std::chrono::steady_clock::now();
-        pool->GetStatistics(&after);
-        if (parts) parts[3] += ns_since(after_began);
+        D3D12MA::Statistics after = pool_stats(pool, slot, &refresh, &grew);
+        if (parts) parts[3] += refresh;
         // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
         // layer's pre-build watches that pool's free space.
         *how |= (pool_index + 1) << 16;
-        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
+        // A block made since the last refresh: the cached count is all a placement may look at.
+        if (SUCCEEDED(hr) && (grew || after.BlockCount > before.BlockCount)) *how |= 8;
         // Which pool served (bits 16-23: its index plus one), whether or not it made a block: the
         // layer's pre-build watches that pool's free space.
         *how |= (pool_index + 1) << 16;
@@ -394,14 +436,14 @@ extern "C" void larp_d3d12ma_prebuild_release(D3D12MA::Allocation* seed) {
     if (seed) seed->Release();
 }
 
-// The free space of pool `pool` (0-2): its blocks' bytes less what is taken from them. A pass over
-// the pool's heaps, for the layer's low-water check before a placement.
+// The free space of pool `pool` (0-2): its blocks' bytes less what is taken from them, from the
+// cached statistics (a placement must not walk the pool's blocks). A stale answer is fine: the
+// caller asks whether the pool is running low, a frame-level question.
 extern "C" void larp_d3d12ma_pool_free(Heaps* heaps, UINT32 pool, UINT64* free_bytes) {
     *free_bytes = 0;
     if (pool > 2) return;
-    D3D12MA::Pool* p = heaps->pools[pool];
-    if (!p) return;
-    D3D12MA::Statistics s = {};
-    p->GetStatistics(&s);
+    UINT64 refresh = 0;
+    bool grew = false;
+    D3D12MA::Statistics s = pool_stats(heaps->pools[pool], pool, &refresh, &grew);
     *free_bytes = s.BlockBytes - s.AllocationBytes;
 }
