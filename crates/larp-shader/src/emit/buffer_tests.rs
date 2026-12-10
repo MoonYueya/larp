@@ -2749,6 +2749,50 @@ mod gpu {
         eprintln!("branch batch: 4 programs x {} cases", cases.len());
     }
 
+    /// LDS round trip: `ds_write_b32` stores the case's word at LDS[0] and
+    /// `ds_read_b32` reads it back (one thread, same address).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_read_write_roundtrip() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        // v0 = 0 (address); ds_write_b32 v0, v1; ds_read_b32 v0, v0.
+        let body = vec![
+            vop1(0x001, 0, 0x80), // v_mov_b32 v0, 0 (inline 0)
+            0xD834_0000,          // ds_write_b32 v0, v1, offset 0
+            0x0000_0100,
+            0xD8D8_0000, // ds_read_b32 v0, v0, offset 0
+            0x0000_0000,
+        ];
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.extend(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let shader = build_cs_parts(
+            words,
+            8,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Uav, 0, 4)],
+            // 512 bytes of LDS (one granule): `rsrc2` bits 15..23.
+            StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+        );
+        let got = run(&host, &shader, &cases, None).expect("run");
+        assert_eq!(got, vals, "ds_write/ds_read did not round-trip");
+        eprintln!("ds_read/write_b32: {} cases", cases.len());
+    }
+
     /// MUBUF stores of 1 to 4 dwords: the root constants are stored, then
     /// each dword is read back with a plain load.
     #[cfg(feature = "difftest")]
@@ -3087,6 +3131,78 @@ mod gpu {
         let want: Vec<u32> = texels.iter().map(|t| t[0]).collect();
         assert_eq!(got, want, "image_sample_lz did not return the texel");
         eprintln!("image_sample_lz: {} texels sampled", cases.len());
+    }
+
+    /// `image_sample_l`: the level of detail follows the coordinates in the
+    /// address registers, as with `_lz`, so level 0 reads the texel.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn image_sample_l_reads_the_texel() {
+        let (w, h) = (4u32, 4u32);
+        let texels = texture_texels(w, h);
+        let cases: Vec<[u32; 4]> = (0..w * h)
+            .map(|i| {
+                let u = (i % w) as f32 + 0.5;
+                let v = (i / w) as f32 + 0.5;
+                [(u / w as f32).to_bits(), (v / h as f32).to_bits(), 0, 0]
+            })
+            .collect();
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_wide_off(3, 8, 4, 0));
+        words.extend_from_slice(&s_load_dwordx4_off(20, 4, 64));
+        for (dst, value) in [(16u8, 0x0000_00C9u32), (17, 0), (18, 0), (19, 0)] {
+            words.push(0xBE80_0000 | (dst as u32) << 16 | 0x03 << 8 | 0xFF);
+            words.push(value);
+        }
+        words.push(vop1(0x001, 1, sgpr(0)));
+        words.push(vop1(0x001, 2, sgpr(1)));
+        words.push(vop1(0x001, 3, sgpr(2)));
+        words.push(0xF090_0108); // image_sample_l v0, v[1], s[8:15], s[16:19]
+        words.push(0x0082_0001);
+        words.extend_from_slice(&buffer_store_dword(0, 20, 0));
+        words.push(S_ENDPGM);
+        let shader = texture_cs(
+            words,
+            4,
+            vec![image_used(ResourceType::Srv, 0, 8), image_used(ResourceType::Uav, 16, 4)],
+        );
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = checked_device(false).expect("a D3D12 device");
+        let got = run_textured(&host, &shader, &cases, &texels, w, h, false).expect("run");
+        let want: Vec<u32> = texels.iter().map(|t| t[0]).collect();
+        assert_eq!(got, want, "image_sample_l did not return the texel");
+        eprintln!("image_sample_l: {} texels sampled", cases.len());
+    }
+
+    /// `image_load_mip` at level 0 (the only level of the texture): the
+    /// texel at the integer coordinates.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn image_load_mip_reads_the_texel() {
+        let (w, h) = (4u32, 4u32);
+        let texels = texture_texels(w, h);
+        let cases: Vec<[u32; 4]> = (0..w * h).map(|i| [i % w, i / w, 0, 0]).collect();
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_wide_off(3, 8, 4, 0));
+        words.extend_from_slice(&s_load_dwordx4_off(20, 4, 64));
+        words.push(vop1(0x001, 1, sgpr(0))); // u
+        words.push(vop1(0x001, 2, sgpr(1))); // v
+        words.push(vop1(0x001, 3, sgpr(2))); // mip
+        words.push(0xF004_0108); // image_load_mip v0, v[1], s[8:15], dmask x
+        words.push(0x0002_0001);
+        words.extend_from_slice(&buffer_store_dword(0, 20, 0));
+        words.push(S_ENDPGM);
+        let shader = texture_cs(
+            words,
+            4,
+            vec![image_used(ResourceType::Srv, 0, 8), image_used(ResourceType::Uav, 16, 4)],
+        );
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = checked_device(false).expect("a D3D12 device");
+        let got = run_textured(&host, &shader, &cases, &texels, w, h, false).expect("run");
+        let want: Vec<u32> = texels.iter().map(|t| t[0]).collect();
+        assert_eq!(got, want, "image_load_mip did not return the texel");
+        eprintln!("image_load_mip: {} texels read back", cases.len());
     }
 
     /// `image_sample` in a compute program: the four lanes of the wave's quad
