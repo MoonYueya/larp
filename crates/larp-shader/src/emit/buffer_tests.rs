@@ -2695,6 +2695,74 @@ mod gpu {
         eprintln!("s_movk_i32: immediates sign-extend");
     }
 
+    /// EXEC-masked compares (`v_cmpx_*`): the compare sets EXEC, then a
+    /// guarded move writes the case's A only where the lane's bit is set;
+    /// the store is masked the same way, so the target keeps zero otherwise.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn cmpx_batch_masks_the_store() {
+        let cases_path = std::env::var("ISADIFF_CMPX_CASES").expect("ISADIFF_CMPX_CASES");
+        let expected_path = std::env::var("ISADIFF_CMPX_EXPECTED").expect("ISADIFF_CMPX_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<(String, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 || f[0].starts_with('#') {
+                continue;
+            }
+            expected.insert((f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3])), (hx(f[4]), hx(f[5])));
+        }
+        let mut by_op: std::collections::BTreeMap<String, Vec<[u32; 4]>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 4 || f[0].starts_with('#') {
+                continue;
+            }
+            by_op.entry(f[0].to_string()).or_default().push([hx(f[1]), hx(f[2]), hx(f[3]), 0]);
+        }
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut bad = Vec::new();
+        for (op, cases) in &by_op {
+            let opcode = match op.as_str() {
+                "v_cmpx_nlt_f32" => 0x01Eu32,
+                "v_cmpx_ngt_f32" => 0x01B,
+                "v_cmpx_lt_f32" => 0x011,
+                "v_cmpx_gt_u32" => 0x0D4,
+                "v_cmpx_le_u32" => 0x0D3,
+                "v_cmpx_lt_u32" => 0x0D1,
+                "v_cmpx_eq_i32" => 0x092,
+                "v_cmpx_ne_i32" => 0x095,
+                other => panic!("unknown cmpx op {other}"),
+            };
+            let mut body = vec![
+                0x7E00_0280,                                // v_mov_b32 v0, 0
+            ];
+            body.extend_from_slice(&buffer_store_dword(0, 8, 0)); // seed target[0] = 0
+            body.push(0x7C00_0000 | opcode << 17 | 0x400 | 0x101); // v_cmpx_* v1, v2 (EXEC)
+            body.push(0x7E00_0301); // v_mov_b32 v0, v1
+            body.extend_from_slice(&buffer_store_dword(0, 8, 0)); // guarded store
+            let shader = build_valu_cs(&body);
+            let got = run(&host, &shader, cases, None).expect("run");
+            for (i, &[a, b, c, _]) in cases.iter().enumerate() {
+                let (p, z) = expected[&(op.clone(), a, b, c)];
+                let (want0, want1) = (if p & 1 != 0 { a } else { 0 }, if z & 1 != 0 { a } else { 0 });
+                total += 1;
+                if got[i] == want0 || got[i] == want1 {
+                    matched += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!("{op} A={a:08x} B={b:08x}: gpu={:08x} want={want0:08x}/{want1:08x}", got[i]));
+                }
+            }
+        }
+        eprintln!("cmpx batch: {matched} matched, {} bad, {total} total", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     #[cfg(feature = "difftest")]
     fn texture_texels(width: u32, height: u32) -> Vec<[u32; 4]> {
         (0..width * height)
