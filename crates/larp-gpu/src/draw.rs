@@ -4364,6 +4364,30 @@ impl State {
                 }
             };
             crate::hitdist::capture(list, srv(0, 528), srv(0, 448), srv(1, 16).unwrap_or(0));
+            let mut table = String::new();
+            if let Some(&Root::Table(base)) = self.roots_ref(true).get(1) {
+                for i in 0..32u64 {
+                    let Some(View::Shader(r, _)) = crate::descriptor::view(base + i * 32) else {
+                        continue;
+                    };
+                    let Some(texture) = crate::resource::host_resource(r as This) else {
+                        continue;
+                    };
+                    // SAFETY: a live D3D12 texture.
+                    let desc = unsafe { texture.GetDesc() };
+                    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                        table.push_str(&format!(
+                            "{i}:fmt{} {}x{} m{} a{}; ",
+                            desc.Format.0,
+                            desc.Width,
+                            desc.Height,
+                            desc.MipLevels,
+                            desc.DepthOrArraySize
+                        ));
+                    }
+                }
+            }
+            crate::hitdist::note_table(&table);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -7143,6 +7167,30 @@ impl State {
                 }
             };
             crate::hitdist::capture(list, srv(0, 528), srv(0, 448), srv(1, 16).unwrap_or(0));
+            let mut table = String::new();
+            if let Some(&Root::Table(base)) = self.roots_ref(true).get(1) {
+                for i in 0..32u64 {
+                    let Some(View::Shader(r, _)) = crate::descriptor::view(base + i * 32) else {
+                        continue;
+                    };
+                    let Some(texture) = crate::resource::host_resource(r as This) else {
+                        continue;
+                    };
+                    // SAFETY: a live D3D12 texture.
+                    let desc = unsafe { texture.GetDesc() };
+                    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                        table.push_str(&format!(
+                            "{i}:fmt{} {}x{} m{} a{}; ",
+                            desc.Format.0,
+                            desc.Width,
+                            desc.Height,
+                            desc.MipLevels,
+                            desc.DepthOrArraySize
+                        ));
+                    }
+                }
+            }
+            crate::hitdist::note_table(&table);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
