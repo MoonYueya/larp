@@ -2215,6 +2215,21 @@ mod gpu {
                 "v_cmp_ge_i32" => cmp(0x7D0C_0501),
                 "v_cmp_ge_u32" => cmp(0x7D8C_0501),
                 "v_cmp_lg_f32" => cmp(0x7C0A_0501),
+                "s_nor_b32" => vec![0x8D06_0100, 0x7E00_0206],
+                "s_absdiff_i32" => vec![0x9606_0100, 0x7E00_0206],
+                "s_brev_b32" => vec![0xBE86_0B00, 0x7E00_0206],
+                "s_cmp_ge_i32" => vec![0xBF03_0100, 0x8506_8081, 0x7E00_0206],
+                "s_cmp_gt_u32" => vec![0xBF08_0100, 0x8506_8081, 0x7E00_0206],
+                "s_bitcmp0_b32" => vec![0xBF0C_0100, 0x8506_8081, 0x7E00_0206],
+                "v_bfi_b32" => vec![0xD54A_0000, 0x040E_0501],
+                "v_min3_u32" => vec![0xD553_0000, 0x040E_0501],
+                "v_bfm_b32" => vec![0xD763_0000, 0x0002_0501],
+                "v_rndne_f32" => vec![0x7E00_4701],
+                "v_mul_f16" => vec![0x6A00_0501],
+                "v_sub_f16" => vec![0x6600_0501],
+                "v_add_nc_u16" => vec![0xD703_0000, 0x0002_0501],
+                "v_pk_min_f16" => vec![0xCC11_0000, 0x1802_0501],
+                "v_pk_max_f16" => vec![0xCC12_0000, 0x1802_0501],
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
@@ -2222,6 +2237,8 @@ mod gpu {
             let ks = &keys[op];
             // Packed 16-bit results carry two NaNs: compare each half.
             let pk = op.starts_with("v_pk_");
+            let f16_op =
+                pk || matches!(op.as_str(), "v_mul_f16" | "v_sub_f16");
             let nan16 = |x: u32| (x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0;
             let half_ok = |g: u32, w: u32| {
                 ((g & 0xFFFF) == (w & 0xFFFF) || (nan16(g & 0xFFFF) && nan16(w & 0xFFFF)))
@@ -2233,7 +2250,7 @@ mod gpu {
                 total += 1;
                 if word == p || word == z {
                     matched += 1;
-                } else if pk && (half_ok(word, p) || half_ok(word, z)) {
+                } else if f16_op && (half_ok(word, p) || half_ok(word, z)) {
                     nan_class += 1;
                 } else if is_nan(word) && (is_nan(p) || is_nan(z)) {
                     // NVIDIA canonicalises a NaN result to 0x7FFFFFFF; AMD's
@@ -2516,6 +2533,182 @@ mod gpu {
             }
         }
         eprintln!("v_lshrrev_b64: {} cases", cases.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `v_lshlrev_b64` (VOP3, 64-bit): same shape as the right-shift batch.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_lshlrev_b64_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_V64L_CASES").expect("ISADIFF_V64L_CASES");
+        let expected_path = std::env::var("ISADIFF_V64L_EXPECTED").expect("ISADIFF_V64L_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut cases: Vec<[u32; 4]> = Vec::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 || f[0].starts_with('#') {
+                continue;
+            }
+            cases.push([hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])]);
+        }
+        let mut expected: std::collections::HashMap<(String, u32, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 7 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])),
+                (hx(f[5]), hx(f[6])),
+            );
+        }
+        let instruction = [0xD6FF_0000u32, 0x0002_0303]; // v_lshlrev_b64 v[0:1], v3, v[1:2]
+        let lo = build_valu_cs(&instruction);
+        let hi = build_valu_cs(&[instruction[0], instruction[1], 0x7E00_0301]);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let got_lo = run(&host, &lo, &cases, None).expect("run lo");
+        let got_hi = run(&host, &hi, &cases, None).expect("run hi");
+        let mut bad = Vec::new();
+        for (i, &[a, b, c, d]) in cases.iter().enumerate() {
+            let want = expected[&("v_lshlrev_b64".to_string(), a, b, c, d)];
+            if got_lo[i] != want.0 || got_hi[i] != want.1 {
+                bad.push(format!(
+                    "A={a:08x} B={b:08x} C={c:08x}: gpu={:08x}/{:08x} want={:08x}/{:08x}",
+                    got_lo[i], got_hi[i], want.0, want.1
+                ));
+            }
+        }
+        eprintln!("v_lshlrev_b64: {} cases", cases.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `ds_add_rtn_u32` returns the LDS word before the add, while the memory
+    /// holds the sum. Two runs: the read-back (the sum) and the returned old
+    /// value.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_add_rtn_u32_returns_the_old_value() {
+        let vals = [
+            0x00000000u32, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0x0000FFFF,
+            0xFFFF0000, 0xAAAAAAAA, 0x55555555, 0x01234567, 0x89ABCDEF,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.extend([
+            vop1(0x001, 0, 0x80), // v_mov_b32 v0, 0 (address)
+            0xD834_0000,          // ds_write_b32 v0, v1, offset 0
+            0x0000_0100,
+            0xD880_0000, // ds_add_rtn_u32 v1, v0, v2
+            0x0100_0200,
+        ]);
+        let mut sum_words = words.clone();
+        sum_words.extend([
+            0xD8D8_0000, // ds_read_b32 v0, v0
+            0x0000_0000,
+        ]);
+        let mut old_words = words.clone();
+        old_words.push(0x7E00_0301); // v_mov_b32 v0, v1
+        let shader = |body: Vec<u32>| {
+            let mut w = body;
+            w.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            w.push(S_ENDPGM);
+            build_cs_parts(
+                w,
+                8,
+                vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                vec![image_used(ResourceType::Uav, 0, 4)],
+                StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+            )
+        };
+        let sums = run(&host, &shader(sum_words), &cases, None).expect("run sum");
+        let olds = run(&host, &shader(old_words), &cases, None).expect("run old");
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(sums[i], c[0].wrapping_add(c[1]), "ds_add_rtn sum case {i}: {c:?}");
+            assert_eq!(olds[i], c[0], "ds_add_rtn old value case {i}: {c:?}");
+        }
+        eprintln!("ds_add_rtn_u32: {} cases", cases.len());
+    }
+
+    /// SOPK immediate compares: `s_cmpk_eq_i32` / `s_cmpk_eq_u32` put the
+    /// compared value in the instruction word, so one program per immediate;
+    /// SCC turns into s6 via `s_cselect_b32 s6, 1, 0`. Expected values come
+    /// from `rj_arith_run alu` (`ISADIFF_SOPKC_CASES` / `_EXPECTED`).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn sopk_compare_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_SOPKC_CASES").expect("ISADIFF_SOPKC_CASES");
+        let expected_path =
+            std::env::var("ISADIFF_SOPKC_EXPECTED").expect("ISADIFF_SOPKC_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<(String, u32, u32), u32> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
+                continue;
+            }
+            expected.insert((f[0].to_string(), hx(f[1]), hx(f[2])), hx(f[4]));
+        }
+        let mut by_op: std::collections::BTreeMap<(String, u32), Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 4 || f[0].starts_with('#') {
+                continue;
+            }
+            by_op
+                .entry((f[0].to_string(), hx(f[2])))
+                .or_default()
+                .push(hx(f[1]));
+        }
+        let host = device(false).expect("a D3D12 device");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut bad = Vec::new();
+        for ((op, imm), words) in &by_op {
+            let op_num = match op.as_str() {
+                "s_cmpk_eq_i32" => 0x003u32,
+                "s_cmpk_eq_u32" => 0x009,
+                other => panic!("unknown SOPK compare {other}"),
+            };
+            let word = 0xB000_0000 | op_num << 23 | 6 << 16 | (imm & 0xFFFF);
+            let body = [
+                0xBE86_0300u32, // s_mov_b32 s6, s0
+                word,
+                0x8506_8081, // s_cselect_b32 s6, 1, 0 (SCC)
+                0x7E00_0206, // v_mov_b32 v0, s6
+            ];
+            let shader = build_valu_cs(&body);
+            let cases: Vec<[u32; 4]> = words.iter().map(|&a| [a, 0, 0, 0]).collect();
+            let got = run(&host, &shader, &cases, None).expect("run");
+            for (i, &a) in words.iter().enumerate() {
+                let want = expected[&(op.clone(), a, *imm)];
+                total += 1;
+                if got[i] == want {
+                    matched += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!(
+                        "{op} {a:08x} imm={imm:08x}: gpu={:08x} want={want:08x}",
+                        got[i]
+                    ));
+                }
+            }
+        }
+        eprintln!("SOPK compare batch: {matched} bit-exact, {} bad, {total} total", bad.len());
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
