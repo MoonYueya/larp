@@ -278,6 +278,10 @@ mod gpu {
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
+        if std::env::var_os("ISADIFF_DUMP_CODE").is_some() {
+            let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
+            eprintln!("code: {}", hex.join(" "));
+        }
         let mut native = NativeProgram {
             stage: HwStage::Cs,
             wave64,
@@ -2589,6 +2593,70 @@ mod gpu {
     }
 
     /// `width`鑴砢height` texels with distinct channels, row major (`y` rows).
+    /// Branch batch: `s_branch`, `s_cbranch_scc0/scc1` and `s_cbranch_vccz`
+    /// each pick one of two moves; the stored value says which.
+    /// (`s_cbranch_execz` is absent: in a compute program larp's mask ballot
+    /// refuses the EXEC masks it can be written from.)
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn branch_batch_selects_the_right_path() {
+        let cases: Vec<[u32; 4]> = [
+            (0u32, 0u32),
+            (1, 0),
+            (5, 5),
+            (5, 6),
+            (0xFFFF_FFFF, 0xFFFF_FFFF),
+            (0, 0x8000_0000),
+            (7, 7),
+            (7, 8),
+            (0x1234_5678, 0x1234_5678),
+            (0x1234_5678, 0x1234_5679),
+            (1, 1),
+            (2, 1),
+        ]
+        .map(|(a, b)| [a, b, 0, 0])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mov = |v: u32| 0xBE86_0380 | v; // s_mov_b32 s6, v (inline 128+v)
+        let cmp = 0xBF06_0100u32; // s_cmp_eq_u32 s0, s1
+        let vmov = 0x7E00_0206u32; // v_mov_b32 v0, s6
+        let equal = |c: &[u32; 4]| c[0] == c[1];
+
+        // s_branch skips the second move.
+        let body = vec![mov(1), 0xBF82_0001, mov(2), vmov];
+        let got = run(&host, &build_valu_cs(&body), &cases, None).expect("s_branch");
+        assert!(got.iter().all(|&x| x == 1), "s_branch: {got:08x?}");
+
+        // s_cbranch_scc0: SCC=0 (not equal) takes the second move.
+        let body = vec![cmp, 0xBF84_0002, mov(1), 0xBF82_0001, mov(2), vmov];
+        let got = run(&host, &build_valu_cs(&body), &cases, None).expect("scc0");
+        let want: Vec<u32> = cases.iter().map(|c| if equal(c) { 1 } else { 2 }).collect();
+        assert_eq!(got, want, "s_cbranch_scc0");
+
+        // s_cbranch_scc1: the equal path takes the second move.
+        let body = vec![cmp, 0xBF85_0002, mov(1), 0xBF82_0001, mov(2), vmov];
+        let got = run(&host, &build_valu_cs(&body), &cases, None).expect("scc1");
+        let want: Vec<u32> = cases.iter().map(|c| if equal(c) { 2 } else { 1 }).collect();
+        assert_eq!(got, want, "s_cbranch_scc1");
+
+        // v_cmp_eq_u32 vcc, v1, v2: VCC==0 (not equal) takes the second move.
+        let body = vec![
+            0x7D84_0501, // v_cmp_eq_u32 vcc, v1, v2
+            0xBF86_0002, // s_cbranch_vccz
+            mov(1),
+            0xBF82_0001,
+            mov(2),
+            vmov,
+        ];
+        let got = run(&host, &build_cs_with(&body, false, [32, 1, 1], false, true), &cases, None)
+            .expect("vccz");
+        let want: Vec<u32> = cases.iter().map(|c| if equal(c) { 1 } else { 2 }).collect();
+        assert_eq!(got, want, "s_cbranch_vccz");
+
+        eprintln!("branch batch: 4 programs x {} cases", cases.len());
+    }
+
     #[cfg(feature = "difftest")]
     fn texture_texels(width: u32, height: u32) -> Vec<[u32; 4]> {
         (0..width * height)
