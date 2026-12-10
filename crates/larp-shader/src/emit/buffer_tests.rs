@@ -2848,12 +2848,12 @@ mod gpu {
         let host = device(false).expect("a D3D12 device");
         let base = build_valu_cs(&[0x8006_0100, 0x7E00_0206]); // s_add s6,s0,s1; v_mov v0,s6
         let want = run(&host, &base, &cases, None).expect("baseline");
-        for hint in [0xBF8C_0000u32, 0xBFA1_0001, 0xBF8F_0001] {
+        for hint in [0xBF8C_0000u32, 0xBFA1_0001, 0xBF8F_0001, 0xBFA3_0000, 0xBFA3_1010] {
             let shader = build_valu_cs(&[hint, 0x8006_0100, 0x7E00_0206]);
             let got = run(&host, &shader, &cases, None).expect("hint");
             assert_eq!(got, want, "hint {hint:08x} changed the result");
         }
-        eprintln!("hint batch: 3 hints x {} cases transparent", cases.len());
+        eprintln!("hint batch: 5 hints x {} cases transparent", cases.len());
     }
 
     /// Minimal scalar memory test: store A to the host-bound buffer, load it
