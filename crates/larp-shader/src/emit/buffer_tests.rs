@@ -4269,6 +4269,82 @@ mod gpu {
         }
     }
 
+    /// The nearest IEEE half to `x` (normal inputs only), as bits and as the
+    /// exact value it denotes.
+    #[cfg(feature = "difftest")]
+    fn half_round(x: f32) -> (u16, f64) {
+        let b = x.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xFF) as i32;
+        let mant = b & 0x7F_FFFF;
+        if exp == 0 && mant == 0 {
+            return (sign, if sign != 0 { -0.0 } else { 0.0 });
+        }
+        assert!(exp > 0 && exp < 0xFF, "half_round: a normal input");
+        let mut he = exp - 127 + 15;
+        let mut m = mant >> 13;
+        let round = (mant >> 12) & 1;
+        let sticky = mant & 0xFFF;
+        if round == 1 && (sticky != 0 || m & 1 == 1) {
+            m += 1;
+            if m == 0x400 {
+                m = 0;
+                he += 1;
+            }
+        }
+        assert!((1..0x1F).contains(&he), "half_round: a normal result");
+        let bits = sign | ((he as u16) << 10) | m as u16;
+        let mag = (1.0 + m as f64 / 1024.0) * 2f64.powi(he - 15);
+        (bits, if sign != 0 { -mag } else { mag })
+    }
+
+    /// The half nearest to `v`, through f32 as the lowering computes there.
+    #[cfg(feature = "difftest")]
+    fn half_bits(v: f64) -> u16 {
+        half_round(v as f32).0
+    }
+
+    /// The 16-bit approximation instructions, against the exact real result in
+    /// f16 ULP: as with [`math_batch_approximates`], AMD defines these by their
+    /// error, and the case word carries the half in its low bits.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn f16_math_batch_approximates() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let rcp_cases: Vec<f32> = vec![
+            0.5, 2.0, 3.0, 7.0, 1.0e-3, 1.0e3, -0.5, -3.0, 12345.0, 0.0001, 1.5, 999.99,
+        ];
+        let exp_cases: Vec<f32> =
+            vec![-10.0, -3.0, -1.0, 0.0, 0.5, 1.0, 2.0, 3.5, 10.0, 0.25, -0.5];
+        // (opcode, name, inputs, exact function, ULP bound)
+        let ops: Vec<(u16, &str, Vec<f32>, fn(f64) -> f64, u32)> = vec![
+            (0x054, "v_rcp_f16", rcp_cases, |x| 1.0 / x, 2),
+            (0x058, "v_exp_f16", exp_cases, |x| 2f64.powf(x), 2),
+        ];
+        for (opcode, name, values, exact, bound) in ops {
+            let shader = build_valu_cs(&[vop1(opcode, 0, sgpr(0))]);
+            let inputs: Vec<(u16, f64)> = values.iter().map(|&x| half_round(x)).collect();
+            let cases: Vec<[u32; 4]> =
+                inputs.iter().map(|&(b, _)| [b as u32, 0, 0, 0]).collect();
+            let got = run(&host, &shader, &cases, None).expect(name);
+            let key = |b: u16| if b & 0x8000 != 0 { !b } else { b | 0x8000 };
+            let mut worst = 0u16;
+            let mut bad = Vec::new();
+            for (i, &(_, xin)) in inputs.iter().enumerate() {
+                let want = half_bits(exact(xin));
+                let g = got[i] as u16;
+                let d = key(g).abs_diff(key(want));
+                worst = worst.max(d);
+                if d > bound as u16 {
+                    bad.push(format!("{name}({xin}) = {g:04x}, want {want:04x} ({d} ulp16)"));
+                }
+            }
+            eprintln!("{name}: worst {worst} f16 ulp (bound {bound})");
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
+    }
+
     /// EXEC-masked compares (`v_cmpx_*`): the compare sets EXEC, then a
     /// guarded move writes the case's A only where the lane's bit is set;
     /// the store is masked the same way, so the target keeps zero otherwise.
