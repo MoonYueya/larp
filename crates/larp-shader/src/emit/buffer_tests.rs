@@ -2118,6 +2118,25 @@ mod gpu {
                 "s_bfm_b32" => vec![0x9206_0100, 0x7E00_0206],
                 "s_bcnt1_i32_b32" => vec![0xBE86_0F00, 0x7E00_0206],
                 "s_ff1_i32_b32" => vec![0xBE86_1300, 0x7E00_0206],
+                "s_sub_i32" => vec![0x8186_0100, 0x7E00_0206],
+                "s_mul_hi_u32" => vec![0x9A86_0100, 0x7E00_0206],
+                "s_cmp_eq_i32" => vec![0xBF00_0100, 0x8506_8081, 0x7E00_0206],
+                "s_cmp_lg_i32" => vec![0xBF01_0100, 0x8506_8081, 0x7E00_0206],
+                "s_cselect_b32" => vec![0xBF01_8002, 0x8506_0100, 0x7E00_0206],
+                "v_trunc_f32" => vec![0x7E00_4301],
+                "v_bfe_u32" => vec![0xD548_0000, 0x040E_0501],
+                "v_mul_hi_u32" => vec![0xD56A_0000, 0x0002_0501],
+                "v_subrev_nc_u32" => vec![0x4E00_0501],
+                "v_add_lshl_u32" => vec![0xD747_0000, 0x040E_0501],
+                "v_lshl_or_b32" => vec![0xD76F_0000, 0x040E_0501],
+                "v_min3_f32" => vec![0xD551_0000, 0x040E_0501],
+                "v_max3_f32" => vec![0xD554_0000, 0x040E_0501],
+                "v_med3_f32" => vec![0xD557_0000, 0x040E_0501],
+                "v_cmp_le_u32" => cmp(0x7D86_0501),
+                "v_cmp_lt_u32" => cmp(0x7D82_0501),
+                "v_cmp_gt_u32" => cmp(0x7D88_0501),
+                "v_cmp_eq_i32" => cmp(0x7D04_0501),
+                "v_cmp_gt_i32" => cmp(0x7D08_0501),
                 "s_wqm_b64_lo" => vec![0xBE86_0A00, 0x7E00_0206],
                 "s_wqm_b64_hi" => vec![0xBE86_0A00, 0x7E00_0207],
                 "v_lshrrev_b32" => vec![0x2C00_0501],
@@ -2658,6 +2677,22 @@ mod gpu {
         assert_eq!(got, want, "s_cbranch_vccz");
 
         eprintln!("branch batch: 4 programs x {} cases", cases.len());
+    }
+
+    /// `s_movk_i32` sign-extends its 16-bit immediate (which sits in the
+    /// instruction word, so one program per immediate).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_movk_immediates_sign_extend() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for imm in [0u16, 1, 0x7FFF, 0x8000, 0xFFFF, 0xFFFE, 0x1234, 0x0100, 0x00FF, 0x8888] {
+            let word = 0xB006_0000u32 | imm as u32; // s_movk_i32 s6, imm
+            let shader = build_valu_cs(&[word, 0x7E00_0206]); // v_mov_b32 v0, s6
+            let got = run(&host, &shader, &[[0, 0, 0, 0]], None).expect("run");
+            assert_eq!(got[0], (imm as i16 as i32) as u32, "s_movk_i32 {imm:#06x}");
+        }
+        eprintln!("s_movk_i32: immediates sign-extend");
     }
 
     #[cfg(feature = "difftest")]
