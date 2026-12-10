@@ -57,6 +57,29 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+/// VM6 native-loader integration (`launcher:vm6-native-v1`): the adapter DLL
+/// injected by VM6Bootstrap resolves these three exports from this process.
+/// Read-only and inert until called; see `larp_loader::vm6`.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_vm6_capabilities() -> u64 {
+    larp_loader::vm6::capabilities()
+}
+
+/// # Safety
+/// `out` must be writable for one `Vm6TitleSnapshot`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn larp_vm6_title_snapshot(
+    out: *mut larp_loader::vm6::Vm6TitleSnapshot,
+) -> i32 {
+    // SAFETY: the caller guarantees `out` is writable.
+    unsafe { larp_loader::vm6::title_snapshot(out) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_vm6_title_tls() -> *mut core::ffi::c_void {
+    larp_loader::vm6::title_tls()
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",

@@ -83,6 +83,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        // VM6 native-loader integration: describe the mapped title for an
+        // injected adapter; does nothing unless the adapter asks for it.
+        crate::vm6::publish_mapped(loaded.base(), &loaded.info);
     }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),

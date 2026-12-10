@@ -36,6 +36,7 @@ mod stacks;
 mod threads;
 mod thunks;
 mod tls;
+pub mod vm6;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 pub mod vehicle_notch;

@@ -40,6 +40,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // VM6 native-loader integration (`larp_loader::vm6`): the adapter DLL
+        // injected by VM6Bootstrap resolves these from the larp process.
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_vm6_capabilities");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_vm6_title_snapshot");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_vm6_title_tls");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
