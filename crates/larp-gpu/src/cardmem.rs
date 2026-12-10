@@ -156,8 +156,21 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`]. `LARP_CARD_TARGET_MB` sets it outright
+    /// for an A/B: nothing shipped sets it, and the measurement that decides
+    /// whether it stays is the one in the reports of 2026-12-11.
     pub(crate) fn target(&self) -> u64 {
+        static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let over = *OVERRIDE.get_or_init(|| {
+            std::env::var("LARP_CARD_TARGET_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|mb| *mb >= 1024)
+                .map(|mb| mb << 20)
+        });
+        if let Some(bytes) = over {
+            return bytes;
+        }
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
