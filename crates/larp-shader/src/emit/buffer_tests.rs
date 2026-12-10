@@ -2067,7 +2067,7 @@ mod gpu {
             std::collections::HashMap::new();
         for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 6 || f[0].starts_with('#') {
+            if f.len() < 6 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
                 continue;
             }
             expected.insert(
@@ -2184,13 +2184,25 @@ mod gpu {
                 "s_cmp_lt_i32" => vec![0xBF04_0100, 0x8506_8081, 0x7E00_0206],
                 "v_cmp_ne_i32" => cmp(0x7D0A_0501),
                 "v_cmp_class_f32" => cmp(0x7D10_0501),
+                "v_min_u32" => vec![0x2600_0501],
+                "v_max_u32" => vec![0x2800_0501],
+                "v_bfrev_b32" => vec![0x7E00_7101],
+                "v_or3_b32" => vec![0xD772_0000, 0x040E_0501],
+                "v_ceil_f32" => vec![0x7E00_4501],
+                "v_pk_add_f16" => vec![0xCC0F_0000, 0x1802_0501],
+                "v_cmp_lt_i32" => cmp(0x7D02_0501),
+                "v_cmp_le_i32" => cmp(0x7D06_0501),
+                "s_cmp_ge_u32" => vec![0xBF09_0100, 0x8506_8081, 0x7E00_0206],
+                "s_cmp_lt_u32" => vec![0xBF0A_0100, 0x8506_8081, 0x7E00_0206],
+                "s_lshl2_add_u32" => vec![0x9786_0100, 0x7E00_0206],
+                "s_lshl4_add_u32" => vec![0x9886_0100, 0x7E00_0206],
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
             let got = run(&host, &shader, cases, None).expect("run");
             let ks = &keys[op];
             // Packed 16-bit results carry two NaNs: compare each half.
-            let pk = op == "v_pk_mul_f16";
+            let pk = op.starts_with("v_pk_");
             let nan16 = |x: u32| (x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0;
             let half_ok = |g: u32, w: u32| {
                 ((g & 0xFFFF) == (w & 0xFFFF) || (nan16(g & 0xFFFF) && nan16(w & 0xFFFF)))
@@ -2234,7 +2246,7 @@ mod gpu {
             std::collections::HashMap::new();
         for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 7 || f[0].starts_with('#') {
+            if f.len() < 7 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
                 continue;
             }
             expected.insert(
@@ -2265,6 +2277,7 @@ mod gpu {
                 "s_or_b64" => (vec![0x8886_0200], true),
                 "s_andn2_b64" => (vec![0x8A86_0200], true),
                 "s_orn2_b64" => (vec![0x8B86_0200], true),
+                "s_nor_b64" => (vec![0x8D86_0200], true),
                 "s_lshl_b64" => (vec![0x8F86_0200], true),
                 "s_bfm_b64" => (vec![0x9286_0302], true),
                 "s_bcnt1_i32_b64" => (vec![0xBE86_1000], false),
@@ -2304,6 +2317,73 @@ mod gpu {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// SOPK immediates: `s_addk_i32` (SCC carry) and `s_mulk_i32` carry the
+    /// addend or multiplier in the instruction word, so one program per
+    /// immediate; each starts from the case's word in `s0`. Expected values
+    /// come from `rj_arith_run alu` (`ISADIFF_SOPK_CASES` / `_EXPECTED`).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn sopk_immediate_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_SOPK_CASES").expect("ISADIFF_SOPK_CASES");
+        let expected_path = std::env::var("ISADIFF_SOPK_EXPECTED").expect("ISADIFF_SOPK_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<(String, u32, u32), u32> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
+                continue;
+            }
+            expected.insert((f[0].to_string(), hx(f[1]), hx(f[2])), hx(f[4]));
+        }
+        let mut by_op: std::collections::BTreeMap<(String, u32), Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 4 || f[0].starts_with('#') {
+                continue;
+            }
+            by_op
+                .entry((f[0].to_string(), hx(f[2])))
+                .or_default()
+                .push(hx(f[1]));
+        }
+        let host = device(false).expect("a D3D12 device");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut bad = Vec::new();
+        for ((op, imm), words) in &by_op {
+            let op_num = match op.as_str() {
+                "s_addk_i32" => 0x00Fu32,
+                "s_mulk_i32" => 0x010,
+                other => panic!("unknown SOPK op {other}"),
+            };
+            let word = 0xB000_0000 | op_num << 23 | 6 << 16 | (imm & 0xFFFF);
+            let body = [
+                0xBE86_0300u32, // s_mov_b32 s6, s0
+                word,
+                0x7E00_0206, // v_mov_b32 v0, s6
+            ];
+            let shader = build_valu_cs(&body);
+            let cases: Vec<[u32; 4]> = words.iter().map(|&a| [a, 0, 0, 0]).collect();
+            let got = run(&host, &shader, &cases, None).expect("run");
+            for (i, &a) in words.iter().enumerate() {
+                let want = expected[&(op.clone(), a, *imm)];
+                total += 1;
+                if got[i] == want {
+                    matched += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!(
+                        "{op} {a:08x} imm={imm:08x}: gpu={:08x} want={want:08x}",
+                        got[i]
+                    ));
+                }
+            }
+        }
+        eprintln!("SOPK batch: {matched} bit-exact, {} bad, {total} total", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// `v_lshrrev_b64` (VOP3, 64-bit): the value's halves from two root
     /// constants, the shift from the third; both result halves compared.
     #[cfg(feature = "difftest")]
@@ -2324,7 +2404,7 @@ mod gpu {
             std::collections::HashMap::new();
         for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 7 || f[0].starts_with('#') {
+            if f.len() < 7 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
                 continue;
             }
             expected.insert(
@@ -3160,7 +3240,7 @@ mod gpu {
             std::collections::HashMap::new();
         for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 6 || f[0].starts_with('#') {
+            if f.len() < 6 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
                 continue;
             }
             expected.insert((f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3])), (hx(f[4]), hx(f[5])));
