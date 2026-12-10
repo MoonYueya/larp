@@ -1959,6 +1959,101 @@ mod gpu {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// Mixed FP16/FP32 FMA batch: VOP3P `op_sel` picks the half and
+    /// `op_sel_hi` says the source is f16; the host GPU's result is compared
+    /// with rj_arith's model. A replaced half that is NaN is compared by
+    /// class (the converted payloads differ), everything else bit-exactly.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn mix_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_MIX_CASES").expect("ISADIFF_MIX_CASES");
+        let expected_path = std::env::var("ISADIFF_MIX_EXPECTED").expect("ISADIFF_MIX_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<
+            (String, u32, u32, u32, u32, u32, u32),
+            (u32, u32),
+        > = std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 9 || f[0].starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4]), hx(f[5]), hx(f[6])),
+                (hx(f[7]), hx(f[8])),
+            );
+        }
+        let mut by_group: std::collections::BTreeMap<(String, u32, u32), Vec<[u32; 4]>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 7 || f[0].starts_with('#') {
+                continue;
+            }
+            by_group
+                .entry((f[0].to_string(), hx(f[5]), hx(f[6])))
+                .or_default()
+                .push([hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])]);
+        }
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let is_nan32 = |x: u32| (x & 0x7F80_0000) == 0x7F80_0000 && (x & 0x007F_FFFF) != 0;
+        let is_nan16 = |x: u32| (x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0;
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut nan_class = 0usize;
+        let mut bad = Vec::new();
+        for ((op, ops, opshi), cases) in &by_group {
+            let opcode = match op.as_str() {
+                "v_fma_mix_f32" => 0x020u32,
+                "v_fma_mixlo_f16" => 0x021,
+                "v_fma_mixhi_f16" => 0x022,
+                other => panic!("unknown mix op {other}"),
+            };
+            // v0 is the destination and starts as the case's seed (v4).
+            let body = vec![
+                0x7E00_0304, // v_mov_b32 v0, v4
+                0xCC00_0000 | opcode << 16 | (ops << 11) | ((opshi >> 2) << 14),
+                0x101 | 0x102 << 9 | 0x103 << 18 | ((opshi & 3) << 27),
+            ];
+            let shader = build_valu_cs(&body);
+            let got = run(&host, &shader, cases, None).expect("run");
+            let fits = |g: u32, w: u32| -> bool {
+                if op == "v_fma_mix_f32" {
+                    g == w || (is_nan32(g) && is_nan32(w))
+                } else if op == "v_fma_mixhi_f16" {
+                    (g & 0xFFFF) == (w & 0xFFFF)
+                        && ((g & 0xFFFF_0000) == (w & 0xFFFF_0000)
+                            || (is_nan16(g >> 16) && is_nan16(w >> 16)))
+                } else {
+                    (g & 0xFFFF_0000) == (w & 0xFFFF_0000)
+                        && ((g & 0xFFFF) == (w & 0xFFFF)
+                            || (is_nan16(g & 0xFFFF) && is_nan16(w & 0xFFFF)))
+                }
+            };
+            for (i, &[a, b, c, seed]) in cases.iter().enumerate() {
+                let (w0, w1) = *expected
+                    .get(&(op.clone(), a, b, c, seed, *ops, *opshi))
+                    .unwrap_or_else(|| panic!("no oracle result for {op} {a:08x} {b:08x} {c:08x} {seed:08x}"));
+                total += 1;
+                let g = got[i];
+                // The host may flush denormals (D3D12's default), so either the
+                // preserving or the flushing oracle result counts.
+                if g == w0 || g == w1 {
+                    matched += 1;
+                } else if fits(g, w0) || fits(g, w1) {
+                    nan_class += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!(
+                        "{op} ops={ops} opshi={opshi} A={a:08x} B={b:08x} C={c:08x} seed={seed:08x}: gpu={g:08x} want={w0:08x}/{w1:08x}"
+                    ));
+                }
+            }
+        }
+        eprintln!("MIX batch: {matched} bit-exact, {nan_class} NaN-class, {} bad, {total} total", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// Scheduling hints must not change a program's arithmetic result. Each
     /// hint is inserted before `s_add_u32 s6, s0, s1` and the same cases are
     /// compared with the hint-free program. This checks larp's `DROPPED`
