@@ -19,9 +19,13 @@
 //! (`crate::cardmem::may_grow`): while the card's use with one more heap is
 //! at or under the target, it may; from there a texture takes free space of
 //! the heaps there are, which `crate::mips` holds free by dropping kept
-//! textures. A texture that finds no room there has a heap made all the
-//! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted.
+//! textures. A texture that finds no room there is committed on its own: the
+//! bytes of that one texture on the card, not a 16 MB block pinned around it,
+//! given back to the system when the host destroys it. (A heap made past the
+//! target is synchronous kernel work of tens of milliseconds under pressure,
+//! measured: 30 to 145 ms a heap; a committed texture is made all the same,
+//! and the card holds no more than the texture needs.) A texture larger than
+//! a heap has a heap of its own, counted.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -42,7 +46,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -58,6 +65,7 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        parts: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_texture_compact(
         heaps: *mut c_void,
@@ -99,10 +107,42 @@ pub(crate) const BLOCK: u64 = 16 << 20;
 static PLACE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
 static HEAPS_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A placement this long says its own line (the first 64): what it was of,
+/// and on which thread and frame.
+const SLOW_PLACING: u64 = 10_000_000;
+
 /// What placements took since the last call: `[calls, ns, most]`, and how many
 /// of them made a heap.
 pub(crate) fn take_slow() -> ([u64; 3], u64) {
     (PLACE_TIME.take(), HEAPS_GROWN.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What the longest placement of the last line took, and how it went: the
+/// nanoseconds of the device's size answers, of the allocator's
+/// `AllocateMemory` (a heap made included) and of the placed texture's
+/// making, then `[ns, size ns, alloc ns, placed ns, made a heap, how,
+/// grow]`. Written by whichever placement takes longest; cleared by
+/// [`take_slow`]. A heap made in a burst is the synchronous kernel work
+/// this exists to tell apart from the rest of a placement
+/// (`d3d12ma/shim.cpp` `larp_d3d12ma_texture`'s `parts`).
+static SLOWEST: std::sync::Mutex<Option<[u64; 7]>> = std::sync::Mutex::new(None);
+
+/// The longest placement of the last line, if there was one: `[ns, size ns,
+/// alloc ns, placed ns, made a heap, how, grow]`.
+pub(crate) fn take_slowest() -> Option<[u64; 7]> {
+    SLOWEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// A placement of `ns` nanoseconds, of which `parts` (the size answers, the
+/// allocation, the placed texture's making), `how` and `grow` as
+/// `larp_d3d12ma_texture`'s: kept when it took longer than the last one
+/// kept.
+fn note_slowest(ns: u64, parts: [u64; 3], how: u32, grow: bool) {
+    let mut slowest = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if slowest.is_some_and(|[most, ..]| most >= ns) {
+        return;
+    }
+    *slowest = Some([ns, parts[0], parts[1], parts[2], u64::from(how & 8 != 0), u64::from(how), u64::from(grow)]);
 }
 
 /// Where each placed texture the layer owns lies: the heap of its piece (a
@@ -347,6 +387,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let mut parts = [0u64; 3];
     let grow = crate::cardmem::may_grow(BLOCK);
     let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -362,13 +403,41 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            parts.as_mut_ptr(),
         )
     };
-    PLACE_TIME.add(began.elapsed().as_nanos() as u64);
+    let took = began.elapsed().as_nanos() as u64;
+    PLACE_TIME.add(took);
     if made.is_ok() && how & 8 != 0 {
         HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    note_slowest(took, parts, how, grow);
+    if took >= SLOW_PLACING {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(
+                ms = took as f64 / 1e6,
+                size = bytes,
+                how,
+                grow,
+                frame = crate::frame::current(),
+                thread = ?std::thread::current().name(),
+                "placed textures: a placement took long (said 64 times at most)"
+            );
+        }
+    }
     if made.is_err() || texture.is_null() {
+        // No room in the pools (the budget may have said no heap, and the
+        // shim no longer overrides that): the texture takes a committed
+        // allocation of its own size instead. One texture's bytes on the
+        // card, not a 16 MB block pinned around it, and it goes back to the
+        // system when the host destroys it — so the card holds no more than
+        // the texture needs, and the texture is made all the same: nothing
+        // the title asked for is lost.
+        if let Some(texture) = committed_texture(host, desc, state, bytes) {
+            crate::cardmem::add(crate::cardmem::COMMITTED_NO_HEAP, 1);
+            return Some(texture);
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -380,7 +449,6 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }
@@ -397,6 +465,40 @@ pub(crate) fn texture(
     {
         all.insert(texture.as_raw() as usize, placed);
     }
+    Some(texture)
+}
+
+/// A committed texture of `desc` in `state` (`bytes` as the placement would
+/// have taken): what a texture is made as when the card's budget said no heap
+/// may be made and the pools have no room. Counted in `crate::hostmem`'s
+/// streamed pool until the host destroys it. `None`, said once, if the host
+/// refuses this too (then the placement fails, as it would have before).
+fn committed_texture(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    bytes: u64,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: the caller's whole description; the out pointer is ours.
+    let made = unsafe {
+        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut texture)
+    };
+    let Some(texture) = made.as_ref().ok().and(texture) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                error = ?made.err(),
+                bytes,
+                "placed textures: a texture could not be committed where the budget allowed no heap: none is made \
+                 (said once)"
+            );
+        });
+        return None;
+    };
+    crate::hostmem::committed(crate::hostmem::Pool::Streamed, &heap, &texture);
+    crate::made::at("texture committed (no heap allowed)", bytes);
     Some(texture)
 }
 

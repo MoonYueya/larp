@@ -277,18 +277,34 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 ///
-/// A per-frame count of heaps was tried here on 2026-12-09 and is **not a
-/// limiter**: a false answer reaches the allocator as
-/// `ALLOCATION_FLAG_NEVER_ALLOCATE`, and `shim.cpp` retries with a heap
-/// allowed inside the same call when no piece fits - so a `CreateHeap`
-/// happens anyway, with one failed allocation before it. A real limiter needs
-/// the shim to report "no room" as a distinct outcome the caller can defer
-/// on. Removed rather than left in place: it cost a failed allocation and
-/// bounded nothing.
+/// This is a real limiter: `shim.cpp` places a texture with
+/// `ALLOCATION_FLAG_NEVER_ALLOCATE` when the answer is no, and a placement
+/// that finds no room then **fails** — `crate::texheap` commits that one
+/// texture on its own size instead, so nothing the title asked for is lost.
+/// A per-frame count of heaps was tried here on 2026-12-09 and removed: the
+/// shim retried with a heap allowed inside the same call, so it bounded
+/// nothing. That retry is gone with this rule's use.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    within_target(f.used, grown, bytes, f.target(), crate::texheap::BLOCK)
+}
+
+/// [`may_grow`]'s rule, on figures: the use, with what the streamed
+/// textures' heaps grew by since the look, with one more `bytes`, **and
+/// `headroom` left after it**, at or under the target.
+///
+/// The headroom is what keeps a burst from growing a heap at the edge: the
+/// figures are a look once a frame, and a streaming burst can add hundreds of
+/// MB between two of them, so a use that just fits on paper can be past the
+/// budget by the time the kernel commits the heap. Measured on a card at its
+/// budget, a 16 MB `CreateHeap` then took 30 to 253 ms, on the title's
+/// thread. With a block of slack the same allocation is made while the card
+/// has room; one that does not fit is committed instead (one texture's bytes,
+/// never a 16 MB block), which the card takes as the same memory and gives
+/// back when the texture goes.
+fn within_target(used: u64, grown: u64, bytes: u64, target: u64, headroom: u64) -> bool {
+    used.saturating_add(grown).saturating_add(bytes).saturating_add(headroom) <= target
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -342,10 +358,11 @@ const LOOKS_OVER: usize = 1;
 /// Kept textures dropped for the target, and their bytes.
 pub(crate) const KEPT_DROPPED: usize = 2;
 pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
-/// Textures placed in a heap made past the target (no room in the heaps
-/// there were), and textures larger than a heap, given one of their own.
-pub(crate) const PAST_TARGET: usize = 4;
-pub(crate) const OWN_HEAP: usize = 5;
+/// Textures larger than a heap, given one of their own.
+pub(crate) const OWN_HEAP: usize = 4;
+/// Textures made as committed allocations of their own size because no heap
+/// could be made for them (the budget's word, or no room; `crate::texheap`).
+pub(crate) const COMMITTED_NO_HEAP: usize = 5;
 /// Streamed textures placed; those of them placed on 4 KiB, and the bytes
 /// that took less than the default alignment would have
 /// (`crate::texheap`).
@@ -392,8 +409,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         it ({} MB), {} given a heap of their own, {} committed for want of one; of {} streamed textures placed {} on \
+         4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -403,8 +420,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
-        c[PAST_TARGET],
         c[OWN_HEAP],
+        c[COMMITTED_NO_HEAP],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
@@ -414,6 +431,25 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::Timed;
+
+    #[test]
+    fn a_growth_is_allowed_only_when_the_target_covers_it_with_a_block_to_spare() {
+        let (block, headroom) = (16u64, 16u64);
+        // Room for the allocation and the whole headroom after it: made.
+        assert!(super::within_target(1000, 0, block, 1000 + block + headroom, headroom));
+        // One byte short of the headroom: not made.
+        assert!(!super::within_target(1000, 0, block, 1000 + block + headroom - 1, headroom));
+        // Heaps made since the look count with the use: a heap made past the
+        // look that leaves the target short bars the next.
+        assert!(!super::within_target(1000, 1, block, 1000 + block + headroom, headroom));
+        // Saturating: a use or growth past the target never wraps into room.
+        assert!(!super::within_target(u64::MAX, 0, block, 1000 + block + headroom, headroom));
+        assert!(!super::within_target(1000, u64::MAX, block, 1000 + block + headroom, headroom));
+        assert!(!super::within_target(1000, 0, u64::MAX, 1000 + block + headroom, headroom));
+        // No headroom asked for: the plain rule, at or under the target.
+        assert!(super::within_target(1000, 0, 100, 1100, 0));
+        assert!(!super::within_target(1000, 0, 101, 1100, 0));
+    }
 
     #[test]
     fn a_timing_sums_the_calls_keeps_the_longest_and_starts_again() {
