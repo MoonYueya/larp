@@ -35,6 +35,16 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Whether the batched copy uploads run on the graphics queue, ahead of the
+/// submission's lists, instead of the copy queue. Same-queue order needs no
+/// cross-queue fence, so a submission sent late no longer stalls the graphics
+/// queue behind the copy queue's start-up.
+#[inline]
+pub(crate) fn opt_copy_on_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COPY_ON_GRAPHICS", "copy uploads on the graphics queue")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
