@@ -2101,9 +2101,12 @@ pub(crate) fn present(
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // not double the next frame's steps. Three quarters of what was
+        // already held, in an experiment against the even cadence's jitter:
+        // the display then follows the title's rate more slowly, so a frame
+        // that came early or late moves the pictures after it less.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        p.interval = (p.interval * 3 + step) / 4;
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
