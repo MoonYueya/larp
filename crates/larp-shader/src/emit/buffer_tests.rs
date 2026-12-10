@@ -2196,6 +2196,10 @@ mod gpu {
                 "s_cmp_lt_u32" => vec![0xBF0A_0100, 0x8506_8081, 0x7E00_0206],
                 "s_lshl2_add_u32" => vec![0x9786_0100, 0x7E00_0206],
                 "s_lshl4_add_u32" => vec![0x9886_0100, 0x7E00_0206],
+                "s_pack_hh_b32_b16" => vec![0x9A06_0100, 0x7E00_0206],
+                // scc -> s6 = scc ? 1 : 0, then out
+                "s_bitcmp1_b32" => vec![0xBF0D_0100, 0x8506_8081, 0x7E00_0206],
+                "v_cmp_class_f16" => cmp(0x7D1E_0501),
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
@@ -2278,6 +2282,8 @@ mod gpu {
                 "s_andn2_b64" => (vec![0x8A86_0200], true),
                 "s_orn2_b64" => (vec![0x8B86_0200], true),
                 "s_nor_b64" => (vec![0x8D86_0200], true),
+                // scc = s0 < s2 (unsigned), then select of s[0:1] / s[2:3]
+                "s_cselect_b64" => (vec![0xBF0A_0200, 0x8586_0200], true),
                 "s_lshl_b64" => (vec![0x8F86_0200], true),
                 "s_bfm_b64" => (vec![0x9286_0302], true),
                 "s_bcnt1_i32_b64" => (vec![0xBE86_1000], false),
@@ -2381,6 +2387,70 @@ mod gpu {
             }
         }
         eprintln!("SOPK batch: {matched} bit-exact, {} bad, {total} total", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// `v_add_co_ci_u32` (VOP2): the carry-in and carry-out are in VCC; the
+    /// prelude sets it with `v_cmp_eq_u32 vcc, v3, v2` (carry-in = c == b),
+    /// the sum goes to v0, and a second run turns the carry into 0/1 in v0.
+    /// Expected lo is the sum and hi the carry, from `rj_arith_run alu64`
+    /// (`ISADIFF_COCI_CASES` / `_EXPECTED`).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_add_co_ci_u32_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_COCI_CASES").expect("ISADIFF_COCI_CASES");
+        let expected_path = std::env::var("ISADIFF_COCI_EXPECTED").expect("ISADIFF_COCI_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut cases: Vec<[u32; 4]> = Vec::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 || f[0].starts_with('#') {
+                continue;
+            }
+            cases.push([hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])]);
+        }
+        let mut expected: std::collections::HashMap<(u32, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 7 || f[0].trim_start_matches('\u{feff}').starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])),
+                (hx(f[5]), hx(f[6])),
+            );
+        }
+        // v_cmp_eq_u32 vcc, v3, v2; v_add_co_ci_u32 v0, v1, v2 (carry -> VCC)
+        let sum_words = vec![0x7D84_0503u32, 0x5000_0501];
+        // Read the carry by turning VCC into 0/1 in v0.
+        let carry_words = vec![
+            0x7D84_0503u32,
+            0x5000_0501,
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_0281, // v_mov_b32 v4, 1
+            0x0200_0903, // v_cndmask_b32 v0, v3, v4, vcc
+        ];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let sums = run(&host, &build_valu_cs(&sum_words), &cases, None).expect("run sum");
+        let carries = run(&host, &build_valu_cs(&carry_words), &cases, None).expect("run carry");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut bad = Vec::new();
+        for (i, &c) in cases.iter().enumerate() {
+            let want = expected[&(c[0], c[1], c[2], c[3])];
+            total += 1;
+            if sums[i] == want.0 && carries[i] == want.1 {
+                matched += 1;
+            } else if bad.len() < 20 {
+                bad.push(format!(
+                    "A={:08x} B={:08x} C={:08x}: gpu={:08x}/{:08x} want={:08x}/{:08x}",
+                    c[0], c[1], c[2], sums[i], carries[i], want.0, want.1
+                ));
+            }
+        }
+        eprintln!("add_co_ci batch: {matched} bit-exact, {} bad, {total} total", bad.len());
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
