@@ -25,6 +25,116 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+/// Measurement (`LARP_CARD_TIMES`): where a draw's recording time goes, and
+/// whether the tables a list builds repeat one another. Nothing is timed
+/// unless the card's time is counted, so a play run pays one branch a call.
+pub(crate) mod cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use crate::cardmem::Timed;
+
+    pub(crate) static BIND: Timed = Timed::new();
+    pub(crate) static TABLES: Timed = Timed::new();
+    pub(crate) static STAND: Timed = Timed::new();
+    pub(crate) static WALK: Timed = Timed::new();
+    pub(crate) static WORK: Timed = Timed::new();
+    pub(crate) static PUT: Timed = Timed::new();
+    pub(crate) static INPUTS: Timed = Timed::new();
+    pub(crate) static TARGETS: Timed = Timed::new();
+    pub(crate) static HOST_DRAW: Timed = Timed::new();
+    /// Builds of a table whose layout and records are another slot's in
+    /// this list (the work a clone of that slot's list would save).
+    pub(crate) static DUPLICATE_BUILDS: AtomicU64 = AtomicU64::new(0);
+    /// Table builds looked at for a duplicate (every build while counted).
+    pub(crate) static BUILDS_LOOKED: AtomicU64 = AtomicU64::new(0);
+
+    /// A moment, while the card's time is counted; nothing otherwise.
+    #[inline]
+    pub(super) fn begin() -> Option<std::time::Instant> {
+        crate::cardzones::times().then(std::time::Instant::now)
+    }
+
+    /// `took` took until now, into `into`.
+    #[inline]
+    pub(super) fn end(took: Option<std::time::Instant>, into: &Timed) {
+        if let Some(took) = took {
+            into.add(took.elapsed().as_nanos() as u64);
+        }
+    }
+
+    /// A span until it is dropped, into a site that lives for the run.
+    pub(super) struct Span(Option<(std::time::Instant, &'static Timed)>);
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            if let Some((took, into)) = &self.0 {
+                into.add(took.elapsed().as_nanos() as u64);
+            }
+        }
+    }
+
+    /// A span into `into` (nothing unless the card's time is counted).
+    #[inline]
+    pub(super) fn span(into: &'static Timed) -> Span {
+        Span(begin().map(|took| (took, into)))
+    }
+
+    /// `builds` builds ran, `duplicate` of them repeat another slot's list.
+    pub(crate) fn built(duplicate: bool) {
+        BUILDS_LOOKED.fetch_add(1, Relaxed);
+        if duplicate {
+            DUPLICATE_BUILDS.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The line, with the frame line and the card's time.
+    pub(crate) fn report(frames: f64) {
+        let ms = |t: [u64; 3]| t[1] as f64 / 1e6 / frames;
+        let each = |t: [u64; 3]| t[0] as f64;
+        let (bind, tables, stand, walk, work, put, inputs, targets, draw) = (
+            BIND.take(),
+            TABLES.take(),
+            STAND.take(),
+            WALK.take(),
+            WORK.take(),
+            PUT.take(),
+            INPUTS.take(),
+            TARGETS.take(),
+            HOST_DRAW.take(),
+        );
+        let builds = BUILDS_LOOKED.swap(0, Relaxed);
+        let duplicate = DUPLICATE_BUILDS.swap(0, Relaxed);
+        if builds == 0 && bind[0] == 0 {
+            return;
+        }
+        tracing::info!(
+            "the draw path per frame (LARP_CARD_TIMES), over {frames:.0} frames (milliseconds summed over the recording \
+             threads; calls a frame in parentheses): bind {:.2} ({:.0}); tables {:.2} ({:.0}), of which stand {:.2} \
+             ({:.0}), the entries' walk {:.2}, the owed work {:.2}, scratch writes {:.2} ({:.0}); input buffers {:.2} \
+             ({:.0}); targets {:.2} ({:.0}); the host's draw {:.2} ({:.0}); table builds {:.0}, of them repeating another \
+             slot's list in the same title list {:.0}",
+            ms(bind),
+            each(bind),
+            ms(tables),
+            each(tables),
+            ms(stand),
+            each(stand),
+            ms(walk),
+            ms(work),
+            ms(put),
+            each(put),
+            ms(inputs),
+            each(inputs),
+            ms(targets),
+            each(targets),
+            ms(draw),
+            each(draw),
+            builds as f64 / frames,
+            duplicate as f64 / frames,
+        );
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -3177,13 +3287,21 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        let took = cost::begin();
+        let bound = self.bind(list, p, false);
+        cost::end(took, &cost::BIND);
+        if !bound {
             return false;
         }
-        if !self.input_buffers(list, p.slots, indexed) {
+        let took = cost::begin();
+        let inputs = self.input_buffers(list, p.slots, indexed);
+        cost::end(took, &cost::INPUTS);
+        if !inputs {
             return false;
         }
+        let took = cost::begin();
         self.targets_used(list);
+        cost::end(took, &cost::TARGETS);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -5308,7 +5426,9 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
+        let took = cost::begin();
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        cost::end(took, &cost::TABLES);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5317,6 +5437,42 @@ impl State {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
         handle
+    }
+
+    /// Measurement (`LARP_CARD_TIMES`): whether another root slot of this
+    /// list holds a list built from the same layout and the same 32-byte
+    /// records, under the same part, host list, live serial, heap, table
+    /// size and (for a persistent table) count of writes: the work a build
+    /// standing in place of this one would save ([`cost::built`]).
+    fn repeats_another_slot(
+        &self,
+        compute: bool,
+        at: At,
+        list: &HostList,
+        heap_key: usize,
+        layout: u64,
+        count: u32,
+        writes: u64,
+        records: &[Option<[u64; 4]>],
+    ) -> bool {
+        let same = |b: &Built| {
+            b.made
+                && b.part == self.part
+                && b.list == list.id()
+                && b.live == self.live.serial()
+                && b.heap == heap_key
+                && b.count == count
+                && b.layout == layout
+                && b.writes == writes
+                && b.records.as_slice() == records
+        };
+        match at {
+            At::Slot(slot) => self.table_slots[usize::from(compute)]
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != usize::from(slot) && same(&s.built)),
+            At::Persistent(i) => self.persistent.iter().any(|(&j, b)| j != i && same(b)),
+        }
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -5441,7 +5597,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, heap, heap_key, compute, at, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5628,6 +5784,8 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
+        compute: bool,
+        at: At,
         staged_here: bool,
         (table, first, described): (u64, u32, Described),
         now: Counts,
@@ -5635,6 +5793,7 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        let _stand = cost::span(&cost::STAND);
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
@@ -5699,6 +5858,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let _walk = cost::span(&cost::WALK);
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -5757,9 +5917,15 @@ impl State {
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
+            if crate::cardzones::times() && !from_before {
+                cost::built(self.repeats_another_slot(compute, at, list, heap_key, layout, count, writes, &built.records));
+            }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                let took = cost::begin();
+                let place = self.put(list, heap_key, host, &built.words);
+                cost::end(took, &cost::PUT);
+                (built.chunk, built.offset) = place?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -5848,6 +6014,8 @@ impl State {
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
+        {
+        let _work = cost::span(&cost::WORK);
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
@@ -5869,6 +6037,7 @@ impl State {
             if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
                 work(self, built, k);
             }
+        }
         }
         built.found.clear();
         if !stands {
@@ -6608,8 +6777,10 @@ impl State {
             });
             // SAFETY: an open list with everything set.
             unsafe {
+                let took = cost::begin();
                 list.list
-                    .DrawInstanced(count, instances, from, first_instance)
+                    .DrawInstanced(count, instances, from, first_instance);
+                cost::end(took, &cost::HOST_DRAW);
             };
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -6912,8 +7083,10 @@ impl State {
             });
             // SAFETY: an open list with everything set.
             unsafe {
+                let took = cost::begin();
                 list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                    .DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                cost::end(took, &cost::HOST_DRAW);
             };
             if hud.is_some() {
                 scissors(list, &self.scissors);

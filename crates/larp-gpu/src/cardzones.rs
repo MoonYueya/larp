@@ -1081,6 +1081,7 @@ pub(crate) fn report() {
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
+    crate::draw::cost::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(
