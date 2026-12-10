@@ -70,6 +70,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
+        include_str!("emit/semantics_tests.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),

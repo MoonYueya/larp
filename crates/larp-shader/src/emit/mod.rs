@@ -108,6 +108,8 @@ mod container;
 mod counted;
 #[cfg(feature = "difftest")]
 mod difftest;
+#[cfg(feature = "difftest")]
+mod semantics_tests;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
