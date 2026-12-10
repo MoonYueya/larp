@@ -1689,16 +1689,33 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    // What the layer itself holds in the PC's memory, by the pools that took
+    // it: the private bytes above are the whole process's, and the title's
+    // own memory is charged to it too.
+    let account = crate::hostmem::now();
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+        "memory: process {} MB private and resident, {} MB committed; the layer's own on the PC {} MB; host copies of \
+         title memory {} alive {} MB; placed textures kept {}; snapshot buffers kept {} MB; submissions started and not \
+         finished {}; objects waiting for one to finish {}",
         crate::host::private_resident() >> 20,
+        crate::host::private_bytes() >> 20,
+        account.total(crate::hostmem::Place::Pc) >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+    );
+    tracing::info!(
+        "  the layer's own on the PC, by what holds it: {}",
+        account
+            .largest(crate::hostmem::Place::Pc)
+            .into_iter()
+            .take(8)
+            .map(|(pool, bytes)| format!("{} {} MB", pool.name(), bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -1712,6 +1729,21 @@ pub(crate) fn memory_line() {
         windows[5] >> 20,
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    tracing::info!(
+        "  the layer's own on the card, by what holds it: {} (and {} MB free in its heaps, {} MB of it in the streamed \
+         textures' {} heaps of {} MB)",
+        account
+            .largest(crate::hostmem::Place::Card)
+            .into_iter()
+            .take(8)
+            .map(|(pool, bytes)| format!("{} {} MB", pool.name(), bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", "),
+        account.free[crate::hostmem::Place::Card as usize] >> 20,
+        account.streamed_free >> 20,
+        crate::texheap::blocks().map_or(0, |blocks| blocks[0]),
+        crate::texheap::BLOCK >> 20,
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \

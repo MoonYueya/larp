@@ -20,11 +20,18 @@
 //! first pages, as many as its chunk's size rounded to 64 KiB (the title
 //! maps no more of a block), and a small page, at the hand-out; all of them
 //! when the block or the emptied small page goes back to the free ones
-//! (one a storage read still writes: when it leaves its rest). So what the
-//! process has committed of the arena is what is handed out, and a title
-//! or layer access to memory given back faults as it would on the console
-//! once the unmap ran, where it read whatever the next owner wrote. The
-//! layer's own reads of title memory at an address it holds from before a
+//! (one a storage read still writes: when it leaves its rest). A freed
+//! block of `DEFER_LEAST` pages or more waits `DEFER_FOR` before its
+//! decommit, which a frame makes a piece at a time (`DRAIN_FRAME_PAGES`):
+//! a `VirtualFree` of many pages under memory pressure is a stall of a
+//! frame, and one of a few pages is not. The pages of a wait stay committed;
+//! a hand-out over them takes them as they are and cancels the wait, so the
+//! wait costs no `VirtualAlloc`. So what the process has committed of the
+//! arena is what is handed out, less the pages of waits not run. A title or
+//! layer access to memory given back faults as it would on the console once
+//! the unmap ran, where it read whatever the next owner wrote; one inside a
+//! wait reads the block's own bytes until it goes. The layer's own reads of
+//! title memory at an address it holds from before a
 //! release go through the kernel and fail there (`crate::safecopy`). Two
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
@@ -87,9 +94,10 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -465,6 +473,94 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+/// A freed block's pages whose decommit waits ([`State::drain`]): the first
+/// page, the committed pages from it, and when they may go.
+#[derive(Clone, Copy, Debug)]
+struct Deferred {
+    page: u32,
+    pages: u32,
+    due: Instant,
+}
+
+/// A freed block of at least this many committed pages (1 MiB) has its
+/// decommit deferred: a `VirtualFree(MEM_DECOMMIT)` of many pages is
+/// synchronous kernel work (one of 15 ms in a title frame under memory
+/// pressure), and one of a few pages is not.
+const DEFER_LEAST: u32 = 16;
+/// How long a freed block's pages wait before their decommit: one they are
+/// handed out in again in that time are not decommitted at all (the hand-out
+/// cancels the decommit and finds them committed).
+const DEFER_FOR: Duration = Duration::from_millis(50);
+/// The most committed pages deferred at once (64 MiB): past it, decommits go
+/// back to being made at once, so a stream that holds its pages goes on
+/// giving them back.
+const DEFER_MOST: u32 = 1024;
+/// The pages one drain decommits before letting the frame go on (2 MiB): a
+/// large decommit is cut into such pieces over frames.
+const DRAIN_PIECE: u32 = 32;
+/// The pages one title frame's drains decommit (8 MiB), and the milliseconds
+/// they may take: the rest waits for the next frame.
+const DRAIN_FRAME_PAGES: u32 = 128;
+const DRAIN_FRAME_NS: u64 = 2_000_000;
+
+/// The committed pages of `[page, page + pages)` in `bits`.
+fn committed_pages(bits: &[u64], page: u32, pages: u32) -> u32 {
+    let mut set = 0;
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        let bit = 1u64 << (p % 64);
+        if bits.get(word).is_some_and(|w| w & bit != 0) {
+            set += 1;
+        }
+    }
+    set
+}
+
+/// [`committed_pages`]'s pages are committed now.
+fn mark_committed(bits: &mut [u64], page: u32, pages: u32) {
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        if let Some(w) = bits.get_mut(word) {
+            *w |= 1u64 << (p % 64);
+        }
+    }
+}
+
+/// [`committed_pages`]'s pages are not committed now.
+fn mark_decommitted(bits: &mut [u64], page: u32, pages: u32) {
+    for p in page..page.saturating_add(pages) {
+        let word = (p / 64) as usize;
+        if let Some(w) = bits.get_mut(word) {
+            *w &= !(1u64 << (p % 64));
+        }
+    }
+}
+
+/// Removes from `deferred` the pages of `[page, page + pages)`, which are
+/// being handed out: they stay committed, and the parts of a deferred range
+/// outside the hand-out wait as they were.
+fn cancel_deferred(deferred: &mut VecDeque<Deferred>, page: u32, pages: u32) {
+    if deferred.is_empty() {
+        return;
+    }
+    let (lo, hi) = (page, page.saturating_add(pages));
+    let mut kept = VecDeque::with_capacity(deferred.len() + 1);
+    while let Some(d) = deferred.pop_front() {
+        let (dlo, dhi) = (d.page, d.page.saturating_add(d.pages));
+        if dhi <= lo || dlo >= hi {
+            kept.push_back(d);
+            continue;
+        }
+        if dlo < lo {
+            kept.push_back(Deferred { page: dlo, pages: lo - dlo, due: d.due });
+        }
+        if dhi > hi {
+            kept.push_back(Deferred { page: hi, pages: dhi - hi, due: d.due });
+        }
+    }
+    *deferred = kept;
+}
+
 struct State {
     base: usize,
     pages: u32,
@@ -479,6 +575,18 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// The freed blocks whose decommit waits, oldest first ([`Deferred`]);
+    /// their pages are still committed.
+    deferred: VecDeque<Deferred>,
+    /// The pages committed now, a bit each: a page of [`State::deferred`]
+    /// is committed, so a hand-out over it needs no `VirtualAlloc`.
+    committed: Vec<u64>,
+    /// The title frame of the last drain, the pages it decommitted and the
+    /// nanoseconds in them (the per-frame [`DRAIN_FRAME_PAGES`] and
+    /// [`DRAIN_FRAME_NS`]).
+    drained_frame: u64,
+    drained_pages: u32,
+    drained_ns: u64,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -519,6 +627,11 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            deferred: VecDeque::new(),
+            committed: vec![0; (pages as usize).div_ceil(64)],
+            drained_frame: u64::MAX,
+            drained_pages: 0,
+            drained_ns: 0,
             counted: 0,
         }
     }
@@ -545,8 +658,10 @@ impl State {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
         let written = f(base + page as usize * PAGE, PAGE << order);
+        let ns = started.elapsed().as_nanos() as u64;
         add(IN_FLIGHT_ASKS, 1);
-        add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
+        add(IN_FLIGHT_NS, ns);
+        WRITTEN_TIME.add(ns);
         written
     }
 
@@ -558,35 +673,104 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
+            self.give_back(page, order, committed);
+        }
+    }
+
+    /// A block whose reads are done goes back to the free ones; its pages are
+    /// decommitted at once, or wait for [`State::drain`] when the block is
+    /// large ([`DEFER_LEAST`]) and the wait's pages are under [`DEFER_MOST`].
+    fn give_back(&mut self, page: u32, order: usize, committed: u32) {
+        self.buddy.give(page, order);
+        let queued: u32 = self.deferred.iter().map(|d| d.pages).sum();
+        if committed >= DEFER_LEAST && queued.saturating_add(committed) <= DEFER_MOST {
+            self.deferred.push_back(Deferred { page, pages: committed, due: Instant::now() + DEFER_FOR });
+        } else {
             self.decommit(page, committed);
-            self.buddy.give(page, order);
         }
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
+        let began = Instant::now();
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let now = Instant::now();
+        let (resting, buddy, deferred, committed) =
+            (&mut self.resting, &mut self.buddy, &mut self.deferred, &mut self.committed);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+            |page, order, pages| {
                 buddy.give(page, order);
+                let queued: u32 = deferred.iter().map(|d| d.pages).sum();
+                if pages >= DEFER_LEAST && queued.saturating_add(pages) <= DEFER_MOST {
+                    deferred.push_back(Deferred { page, pages, due: now + DEFER_FOR });
+                } else {
+                    mark_decommitted(committed, page, pages);
+                    Self::decommit_at(base, page, pages);
+                }
             },
         );
+        SETTLE_TIME.add(began.elapsed().as_nanos() as u64);
+        self.drain();
+    }
+
+    /// Decommits the freed blocks due ([`Deferred`]), a piece at a time and
+    /// within the title frame's budget ([`DRAIN_FRAME_PAGES`],
+    /// [`DRAIN_FRAME_NS`]); the rest waits for the next call, so one large
+    /// `VirtualFree` is spread over frames instead of stalling one.
+    fn drain(&mut self) {
+        let frame = crate::frame::current();
+        if frame != self.drained_frame {
+            self.drained_frame = frame;
+            self.drained_pages = 0;
+            self.drained_ns = 0;
+        }
+        if self.drained_pages >= DRAIN_FRAME_PAGES || self.drained_ns >= DRAIN_FRAME_NS {
+            return;
+        }
+        let now = Instant::now();
+        while self.drained_pages < DRAIN_FRAME_PAGES && self.drained_ns < DRAIN_FRAME_NS {
+            let Some(front) = self.deferred.front().copied() else { break };
+            if front.due > now {
+                break;
+            }
+            let mut d = front;
+            let take = d.pages.min(DRAIN_PIECE).min(DRAIN_FRAME_PAGES - self.drained_pages);
+            self.deferred.pop_front();
+            let began = Instant::now();
+            self.decommit(d.page, take);
+            self.drained_pages += take;
+            self.drained_ns += began.elapsed().as_nanos() as u64;
+            d.page += take;
+            d.pages -= take;
+            if d.pages > 0 {
+                d.due = now;
+                self.deferred.push_front(d);
+            }
+        }
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones; false if the host refused. A page a deferred decommit has
+    /// not taken is still committed: the hand-out cancels its decommit
+    /// ([`cancel_deferred`]) and commits only the pages not committed.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        cancel_deferred(&mut self.deferred, page, pages);
+        let had = committed_pages(&self.committed, page, pages);
+        if had == pages {
+            COMMIT_TIME.add(started.elapsed().as_nanos() as u64);
+            return true;
+        }
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        COMMIT_TIME.add(ns);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -596,8 +780,9 @@ impl State {
             );
             return false;
         }
+        mark_committed(&mut self.committed, page, pages);
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        COMMITTED.fetch_add(u64::from(pages - had) * PAGE as u64, Relaxed);
         true
     }
 
@@ -605,7 +790,8 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
+    fn decommit(&mut self, page: u32, pages: u32) {
+        mark_decommitted(&mut self.committed, page, pages);
         Self::decommit_at(self.base, page, pages);
     }
 
@@ -615,9 +801,12 @@ impl State {
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle`; the deferred
+        // ones `drain`, which `commit` cancels on a hand-out).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        DECOMMIT_TIME.add(ns);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -1053,6 +1242,21 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The time the arena's page commits, decommits and settles took on the
+/// title's threads, and the asks whether a storage read still writes a block:
+/// the synchronous work a streaming burst makes in a frame.
+static COMMIT_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static DECOMMIT_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static SETTLE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static WRITTEN_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+
+/// What these took since the last call, for the always-on line of the frame
+/// line: `[[calls, ns, most]; 4]` of the commits, the decommits, the settles
+/// and the asks.
+pub(crate) fn take_slow() -> [[u64; 3]; 4] {
+    [COMMIT_TIME.take(), DECOMMIT_TIME.take(), SETTLE_TIME.take(), WRITTEN_TIME.take()]
+}
+
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
@@ -1262,6 +1466,41 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn committed_page_bits_count_and_clear_across_words() {
+        let mut bits = [0u64; 3];
+        assert_eq!(committed_pages(&bits, 60, 10), 0);
+        mark_committed(&mut bits, 60, 10);
+        assert_eq!(committed_pages(&bits, 60, 10), 10);
+        assert_eq!(committed_pages(&bits, 59, 12), 10);
+        // A page outside them is not touched.
+        assert_eq!(committed_pages(&bits, 0, 60), 0);
+        mark_decommitted(&mut bits, 64, 4);
+        assert_eq!(committed_pages(&bits, 60, 10), 6);
+        // Idempotent.
+        mark_committed(&mut bits, 64, 4);
+        mark_committed(&mut bits, 64, 4);
+        assert_eq!(committed_pages(&bits, 60, 10), 10);
+    }
+
+    #[test]
+    fn a_hand_out_cancels_its_pages_and_leaves_the_rest_of_a_deferred_range_waiting() {
+        let due = Instant::now();
+        let d = |page, pages| Deferred { page, pages, due };
+        let mut deferred: VecDeque<_> = [d(10, 20), d(100, 10), d(200, 5)].into();
+        // The middle of the first: its two sides wait as they were.
+        cancel_deferred(&mut deferred, 15, 10);
+        let ranges: Vec<_> = deferred.iter().map(|d| (d.page, d.pages)).collect();
+        assert_eq!(ranges, [(10, 5), (25, 5), (100, 10), (200, 5)]);
+        // A whole one: gone.
+        cancel_deferred(&mut deferred, 100, 10);
+        let ranges: Vec<_> = deferred.iter().map(|d| (d.page, d.pages)).collect();
+        assert_eq!(ranges, [(10, 5), (25, 5), (200, 5)]);
+        // Nothing of it: all stay.
+        cancel_deferred(&mut deferred, 300, 10);
+        assert_eq!(deferred.len(), 3);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

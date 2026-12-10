@@ -58,6 +58,13 @@
 //!   `0x22dd3c0`, `0x22d6900`; the writers `0x12e17b0`, `0x199be80`), with
 //!   the active binding (state 4..=7 or fired) first, else the key/mouse one.
 //! - `0x1b4e3d0`: notes the action (`id`, `user`) for the thread.
+//! - `0x22d6900` (the HUD's action -> icons) and `0x22d7000` (a source ->
+//!   icon): the gameplay help prompts' path. `0x22d6900` calls `0x50c420`
+//!   too (its return address is in `ICON_LOOKUPS`), then `0x22d6f20` walks
+//!   the binding's sources and `0x22d7000` maps `PAD_*` only, so with the
+//!   keyboard and mouse in use the key binding the first-binding hook put at
+//!   [0] gave no icon and the idle prompt kept the pad's. A `KEY_*`/
+//!   `MOUSE_*` source now gets its native icon here.
 //! - `0x1b4e4a0`: decides the device in use; with the keyboard and mouse it
 //!   picks the action's key source: the item whose `param` is a
 //!   `KEY_*`/`MOUSE_*` the icon movie has an icon for, the key table's first
@@ -138,8 +145,68 @@ const ICON_CODE: [u8; 0x67] = [
     0x81, 0x8b, 0x00, 0xc3, 0x0f, 0xb6, 0xc2, 0x8d, 0x84, 0x48, 0xe0, 0x9f, 0xff, 0xff, 0x48, 0x8d,
     0x0d, 0x2b, 0xe9, 0x64, 0x04, 0xeb, 0xe6,
 ];
+/// `push rsi; push rdi; sub rsp, 0x48`.
+const HUD_ACTION: usize = 0x022d_6900;
+const HUD_ACTION_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48];
+const HUD_ACTION_CODE: [u8; 0x20] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x4c, 0x89, 0xc6, 0x4c, 0x8d, 0x44, 0x24, 0x24, 0x48, 0x8d,
+    0x7c, 0x24, 0x28, 0x66, 0x41, 0x89, 0x08, 0x41, 0x88, 0x50, 0x02, 0x48, 0x8d, 0x0d, 0xae, 0x0f,
+];
+/// `push rsi; push rdi; push rbx; sub rsp, 0x40`.
+const HUD_ITEM: usize = 0x022d_6f20;
+const HUD_ITEM_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
+const HUD_ITEM_CODE: [u8; 0x20] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce, 0x48, 0x89, 0xd7,
+    0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x49, 0x08, 0x48, 0x89, 0x4c, 0x24, 0x28, 0x48, 0x85,
+];
+/// The HUD's input-icon descriptor parser (`0x5b6c900(owner, name, out)`):
+/// its `name` is the C string the prompt gives (`~INPUT_CONTEXT~`,
+/// `ACTION_...`, `BLIP_...`), the last place a prompt names what it shows.
+/// Counted and named only (`prompt icons: the HUD names an input icon ...`).
+const HUD_DESC: usize = 0x05b6_c900;
+/// `push r15; push r14; push r13; push r12; push rsi`.
+const HUD_DESC_PROLOGUE: [u8; 9] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56];
+const HUD_DESC_CODE: [u8; 0x20] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x48,
+    0x01, 0x00, 0x00, 0x41, 0xc7, 0x40, 0x1c, 0x06, 0x00, 0x00, 0x00, 0x48, 0x85, 0xd2, 0x0f, 0x84,
+];
+
+/// The `k_%u_0` keyboard sprite-name formatter (`0x5de0c60(out, kind,
+/// number, ...) -> out`): the name the icon widget turns into a sprite. A
+/// read-only probe names what the HUD asks for in each device mode before
+/// anything rewrites it.
+const HUD_SPRITE: usize = 0x05de_0c60;
+/// `push rsi; sub rsp, 0x30`.
+const HUD_SPRITE_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x30];
+const HUD_SPRITE_CODE: [u8; 0x20] = [
+    0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x44, 0x24, 0x50, 0xba, 0x1e, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xce, 0x4c, 0x89, 0x00, 0x4c, 0x89, 0x48, 0x08, 0x4c, 0x8d, 0x05, 0xa1, 0x89, 0x9a, 0x00,
+];
+
 /// An item's two parameters -> a combined icon (`ecx`, `edx`), detoured.
 const COMBINED: usize = 0x022d_9860;
+/// The HUD's source -> icon append (`ecx` = a source parameter, `dl` and `r8b`
+/// flags, `r9` = the icon list `{count at +0xf0, 40-byte entries}`), detoured:
+/// a `KEY_*`/`MOUSE_*` gets the icon movie's native key cap in place of the
+/// nothing it used to get (0x22d7000 maps `PAD_*` alone). This is the HUD
+/// game prompts' path (`0x22d6900` -> `0x22d6f20` -> here), not the action
+/// walk `0x1b4e4a0`: the two never meet.
+const HUD_ICON: usize = 0x022d_7000;
+/// `push rsi; push rdi; sub rsp, 0x28`.
+const HUD_ICON_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
+/// Up to the `PAD_*` class branch (`0x22d7000..0x22d702d`).
+const HUD_ICON_CODE: [u8; 0x2d] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xc8, 0x25, 0x00, 0xf0, 0x00, 0x00, 0x3d, 0x00, 0x30,
+    0x00, 0x00, 0x0f, 0x85, 0xa0, 0x00, 0x00, 0x00, 0x89, 0xc8, 0x25, 0xfc, 0x3f, 0xff, 0xff, 0x3d,
+    0x10, 0x30, 0x00, 0x00, 0x0f, 0x95, 0xc0, 0x41, 0x08, 0xd0, 0x41, 0x80, 0xf0,
+];
+/// The HUD icon list's count (`+0xf0`) and room (the title checks `< 6`).
+const HUD_LIST_COUNT: usize = 0xf0;
+const HUD_LIST_ROOM: u32 = 6;
+/// The icon appended at the HUD list entry's index: 8 bytes (icon), 4 (a
+/// flag), and a word at `+0x24`.
+const HUD_ENTRY_BYTES: usize = 40;
+
 /// `push rsi; push rdi; sub rsp, 0x28`.
 const COMBINED_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
 /// The whole function.
@@ -206,8 +273,9 @@ const MOST_BINDINGS: u32 = 16;
 /// function it is in. Every one passes the binding it gets to the icon walk
 /// (`0x1b4e450` / `0x22d9ce0` -> `0x1b4e4a0`) or to the combined icon of
 /// several actions (`0x22d9b00`, `-1` unless the sources are `PAD_*`).
-const ICON_LOOKUPS: [(usize, &str); 6] = [
+const ICON_LOOKUPS: [(usize, &str); 7] = [
     (0x01b4_e405, "0x1b4e3d0 (an action's icons)"),
+    (0x022d_692f, "0x22d6900 (an action's HUD icons)"),
     (0x022d_9812, "0x22d97d0 (an action's icons by handle index)"),
     (0x022d_98d8, "0x22d98a0 (an action's icons by action index)"),
     (0x022d_9997, "0x22d9920 (several actions' icons)"),
@@ -238,6 +306,16 @@ static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_PAIR_ICONS: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SOURCES: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HUD_ICON: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HUD_ACTION: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HUD_ITEM: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HUD_DESC: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HUD_SPRITE: AtomicUsize = AtomicUsize::new(0);
+/// Calls seen on the HUD chain, for the 5 s summary: `0x22d6900` (an action's
+/// HUD icons), `0x22d6f20` (an item's sources), and `0x22d7000` (a source's
+/// icon) above.
+static HUD_ACTION_CALLS: AtomicU64 = AtomicU64::new(0);
+static HUD_ITEM_CALLS: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_COMBINED: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_FIRST_BINDING: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_BINDINGS: AtomicUsize = AtomicUsize::new(0);
@@ -1281,6 +1359,353 @@ unsafe extern "C" fn icon_hook(param: u32, a2: u32, a3: u32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// The HUD's source -> icon append (`0x22d7000`).
+// ---------------------------------------------------------------------------
+
+type HudIconFn = unsafe extern "C" fn(u32, u32, u32, usize) -> i32;
+
+/// In place of `0x22d7000`: with the keyboard and mouse in use, a key or
+/// mouse source gets the icon movie's native key cap. The title's function
+/// only maps `PAD_*` (a key source gives no icon), so the HUD prompts read
+/// through `0x22d6900` kept the pad's picture (or none) after the binding
+/// hook moved the key in. Any other source (the pad, `0xf000`) is the
+/// title's.
+unsafe extern "C" fn hud_icon_hook(param: u32, a2: u32, a3: u32, list: usize) -> i32 {
+    let title = || unsafe {
+        std::mem::transmute::<usize, HudIconFn>(ORIGINAL_HUD_ICON.load(Ordering::Acquire))(param, a2, a3, list)
+    };
+    HUD_ICON_CALLS.fetch_add(1, Ordering::Relaxed);
+    if hud_key_wanted(keyboard_in_use(), param)
+        && let Some(icon) = native_icon(param)
+        && append_hud_icon(list, icon as i32)
+    {
+        if HUD_KEY_ICONS.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                source = %param_label(param),
+                icon = format_args!("{icon:#x}"),
+                class = format_args!("Main_Button_{icon}"),
+                frame = larp_gpu::frame::current(),
+                "prompt icons: the HUD prompt's source is drawn as its key cap (0x22d7000; the gameplay help prompts' path)"
+            );
+        }
+        return 1;
+    }
+    title()
+}
+
+/// Whether the HUD's icon function should draw `param` itself: the keyboard
+/// and mouse are in use and the parameter is a key or the mouse.
+fn hud_key_wanted(keyboard: bool, param: u32) -> bool {
+    keyboard && is_key_or_mouse(param)
+}
+
+type HudActionFn = unsafe extern "C" fn(u32, u32, usize) -> usize;
+type HudItemFn = unsafe extern "C" fn(usize, usize) -> usize;
+
+/// In place of `0x22d6900`: counts the calls, then the title's. (`0x22d6900`
+/// calls `0x50c420` at `0x22d692a` — that return address is in
+/// `ICON_LOOKUPS` — so a non-zero count also shows as `binding_lookups`.)
+unsafe extern "C" fn hud_action_hook(id: u32, user: u32, list: usize) -> usize {
+    HUD_ACTION_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the detour stored the copy before the hook could be reached;
+    // the title's arguments (its first three registers; it uses no more).
+    unsafe { std::mem::transmute::<usize, HudActionFn>(ORIGINAL_HUD_ACTION.load(Ordering::Acquire))(id, user, list) }
+}
+
+/// In place of `0x22d6f20`: counts the calls, then the title's.
+unsafe extern "C" fn hud_item_hook(item: usize, list: usize) -> usize {
+    HUD_ITEM_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, HudItemFn>(ORIGINAL_HUD_ITEM.load(Ordering::Acquire))(item, list) }
+}
+
+type HudDescFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
+
+/// In place of `0x5b6c900`: names the descriptor for the log, then the
+/// title's parse. The descriptor string is the prompt's input (`~INPUT_...~`
+/// or an `ACTION_...`/`BLIP_...` name), which is what the HUD draws.
+unsafe extern "C" fn hud_desc_hook(owner: usize, desc: usize, out: usize) -> usize {
+    HUD_DESC_CALLS.fetch_add(1, Ordering::Relaxed);
+    if let Some(text) = c_string(desc) {
+        let fresh = {
+            if HUD_DESC_LOGGED.load(Ordering::Relaxed) >= 96 {
+                false
+            } else {
+                let mut seen = HUD_DESC_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let new = seen.insert(text.clone());
+                if new {
+                    HUD_DESC_LOGGED.fetch_add(1, Ordering::Relaxed);
+                }
+                new
+            }
+        };
+        if fresh {
+            let caller = title_callers_rva().iter().find(|&&rva| rva != 0).copied().unwrap_or(0);
+            tracing::info!(
+                descriptor = %text,
+                caller = format_args!("{:#x}", PREFERRED + caller),
+                frame = larp_gpu::frame::current(),
+                "prompt icons: the HUD names an input icon (0x5b6c900; ~INPUT_/ACTION_/BLIP_ descriptor)"
+            );
+        }
+    }
+    // SAFETY: the detour stored the copy before the hook could be reached;
+    // the title's arguments.
+    unsafe { std::mem::transmute::<usize, HudDescFn>(ORIGINAL_HUD_DESC.load(Ordering::Acquire))(owner, desc, out) }
+}
+
+/// The NUL-terminated text at `at` (at most 96 bytes), when readable.
+fn c_string(at: usize) -> Option<String> {
+    if at < 0x1_0000 {
+        return None;
+    }
+    let mut buf = [0u8; 96];
+    if !crate::memcheck::read_bytes(at, &mut buf) {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    if len == 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..len]).ok()?;
+    // The input-icon descriptors only; other UI strings are not our business.
+    (text.contains("INPUT_")
+        || text.starts_with("ACTION_")
+        || text.starts_with("BLIP_")
+        || text.starts_with("PAD_")
+        || text.starts_with("KEY_")
+        || text.starts_with('~'))
+        .then(|| text.to_owned())
+}
+
+static HUD_DESC_CALLS: AtomicU64 = AtomicU64::new(0);
+static HUD_DESC_LOGGED: AtomicU64 = AtomicU64::new(0);
+static HUD_DESC_SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+type HudSpriteFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+
+/// In place of `0x5de0c60`: names the `k_%u_0` sprite the HUD asks for, then
+/// the title's format. Read-only (the number is the caller's own argument).
+unsafe extern "C" fn hud_sprite_hook(out: usize, kind: usize, number: usize, extra: usize) -> usize {
+    HUD_SPRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let key = (kind & 0xffff_ffff, number & 0xffff_ffff);
+    let fresh = {
+        if HUD_SPRITE_LOGGED.load(Ordering::Relaxed) >= 96 {
+            false
+        } else {
+            let mut seen = HUD_SPRITE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let new = seen.insert(key);
+            if new {
+                HUD_SPRITE_LOGGED.fetch_add(1, Ordering::Relaxed);
+            }
+            new
+        }
+    };
+    if fresh {
+        if number <= 0xff {
+            HUD_SPRITE_KEY.fetch_add(1, Ordering::Relaxed);
+        } else {
+            HUD_SPRITE_PAD.fetch_add(1, Ordering::Relaxed);
+        }
+        let sprite = format!("k_{number}_0");
+        let callers = title_callers_rva()
+            .iter()
+            .map(|&rva| format!("{:#x}", PREFERRED + rva))
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(
+            sprite = %sprite,
+            number = format_args!("{number:#x}"),
+            kind = format_args!("{kind:#x}"),
+            callers = %callers,
+            device = if keyboard_in_use() { "keyboard+mouse" } else { "pad" },
+            frame = larp_gpu::frame::current(),
+            "prompt icons: the HUD asks for a k_%u_0 sprite (0x5de0c60)"
+        );
+    }
+    // SAFETY: the detour stored the copy before the hook could be reached;
+    // the title's arguments.
+    unsafe { std::mem::transmute::<usize, HudSpriteFn>(ORIGINAL_HUD_SPRITE.load(Ordering::Acquire))(out, kind, number, extra) }
+}
+
+static HUD_SPRITE_CALLS: AtomicU64 = AtomicU64::new(0);
+static HUD_SPRITE_KEY: AtomicU64 = AtomicU64::new(0);
+static HUD_SPRITE_PAD: AtomicU64 = AtomicU64::new(0);
+static HUD_SPRITE_LOGGED: AtomicU64 = AtomicU64::new(0);
+static HUD_SPRITE_SEEN: LazyLock<Mutex<HashSet<(usize, usize)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+type HudDrawFn = unsafe extern "C" fn(
+    usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
+) -> usize;
+
+/// In place of the `call 0x2a52d80` at `0x1be3fc7`: reads the icon list at
+/// `rdx` (`list`; the second argument) for the log, then the title's draw.
+unsafe extern "C" fn hud_draw_hook(
+    a1: usize,
+    list: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    a11: usize,
+    a12: usize,
+    a13: usize,
+    a14: usize,
+    a15: usize,
+) -> usize {
+    HUD_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    if let Some(draw) = hud_draw_of(list) {
+        if draw.keyboard {
+            if draw.icons[..usize::from(draw.count)].iter().any(|&icon| icon >= larp_game::prompts::KEY_ICONS) {
+                HUD_DRAW_KEY.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            HUD_DRAW_PAD.fetch_add(1, Ordering::Relaxed);
+        }
+        let fresh = {
+            if HUD_DRAW_LOGGED.load(Ordering::Relaxed) >= 96 {
+                false
+            } else {
+                let mut seen = HUD_DRAW_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let new = seen.insert(draw);
+                if new {
+                    HUD_DRAW_LOGGED.fetch_add(1, Ordering::Relaxed);
+                }
+                new
+            }
+        };
+        if fresh {
+            // Only the first few lists pay for the stack walk.
+            let caller = title_callers_rva().first().copied().unwrap_or(0);
+            let icons = draw.icons[..usize::from(draw.count)]
+                .iter()
+                .map(|&icon| format!("{icon:#x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(
+                device = if draw.keyboard { "keyboard+mouse" } else { "pad" },
+                icons = %icons,
+                caller = format_args!("{:#x}", PREFERRED + caller),
+                frame = larp_gpu::frame::current(),
+                "prompt icons: the HUD draws an icon list (0x2a52d80 through 0x1be3fc7; every button picture passes here)"
+            );
+        }
+    }
+    // SAFETY: the call site's own arguments; the title's draw.
+    unsafe {
+        std::mem::transmute::<usize, HudDrawFn>(base() + HUD_DRAW)(
+            a1, list, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+        )
+    }
+}
+
+/// The icon list at `list`, as the title's draw reads it.
+fn hud_draw_of(list: usize) -> Option<HudDraw> {
+    let (count, icons) = hud_draw_icons(list)?;
+    Some(HudDraw {
+        keyboard: keyboard_in_use(),
+        count,
+        icons,
+    })
+}
+
+/// The icons the title's draw reads from `list` (`count` at `+0x18`, icons
+/// at `+0`), or `None` when the list is not readable.
+fn hud_draw_icons(list: usize) -> Option<(u8, [u32; HUD_DRAW_ROOM])> {
+    // The call site is this one (its bytes are compared at install) and its
+    // `rdx` is the UI's own stack list: valid for the call.
+    if list < 0x1_0000 {
+        return None;
+    }
+    // SAFETY: the list the caller just built, on its stack.
+    let count = unsafe { ((list + HUD_DRAW_COUNT) as *const u32).read_unaligned() }.min(HUD_DRAW_ROOM as u32) as u8;
+    let mut icons = [0u32; HUD_DRAW_ROOM];
+    // SAFETY: the icons the title's draw reads (count 6 or less).
+    for (at, icon) in icons.iter_mut().enumerate().take(usize::from(count)) {
+        *icon = unsafe { ((list + at * 4) as *const u32).read_unaligned() };
+    }
+    Some((count, icons))
+}
+
+/// The title's return addresses above this call, as RVAs (at most 3).
+fn title_callers_rva() -> Vec<usize> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let (base, size) = (base(), IMAGE_SIZE.load(Ordering::Relaxed));
+    let mut frames = [std::ptr::null_mut(); 10];
+    // SAFETY: fills at most `frames.len()` return addresses.
+    let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames[..usize::from(n)]
+        .iter()
+        .map(|&f| f as usize)
+        .filter(|&a| a > base && a < base + size)
+        .take(3)
+        .map(|a| a - base)
+        .collect()
+}
+
+static HUD_DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+static HUD_DRAW_PAD: AtomicU64 = AtomicU64::new(0);
+static HUD_DRAW_KEY: AtomicU64 = AtomicU64::new(0);
+static HUD_DRAW_SEEN: LazyLock<Mutex<HashSet<HudDraw>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Distinct lists logged so far (96); after that no lock is taken.
+static HUD_DRAW_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Appends `icon` to the title's HUD icon list (`0x22d7000`'s own append:
+/// count at `+0xf0`, room for [`HUD_LIST_ROOM`], a 40-byte entry per icon).
+/// `false` when the list cannot be written or is full, so the title's answer
+/// stands.
+fn append_hud_icon(list: usize, icon: i32) -> bool {
+    if list < 0x1_0000 || !crate::memcheck::writable(list + HUD_LIST_COUNT, std::mem::size_of::<u32>()) {
+        return false;
+    }
+    // SAFETY: the list is the title's, writable at the count, at the entry
+    // (`0x22d7000` writes the same fields, and its caller gives the room).
+    unsafe {
+        let count = ((list + HUD_LIST_COUNT) as *const u32).read_unaligned();
+        if count >= HUD_LIST_ROOM {
+            return false;
+        }
+        let entry = list + count as usize * HUD_ENTRY_BYTES;
+        if !crate::memcheck::writable(entry, HUD_ENTRY_BYTES) {
+            return false;
+        }
+        ((list + HUD_LIST_COUNT) as *mut u32).write_unaligned(count + 1);
+        (entry as *mut i32).write_unaligned(icon);
+        ((entry + 4) as *mut u8).write_volatile(0);
+        ((entry + 0x24) as *mut u16).write_unaligned(0);
+    }
+    true
+}
+
+/// The HUD's icon list -> Scaleform (`0x1be3fc7` calls `0x2a52d80` with the
+/// list at `rdx`): the place every button picture is made, whichever lookup
+/// filled it. A call-site hook counts and names what the game draws, so a
+/// prompt path the action hooks never see still shows its icons here.
+const HUD_DRAW_CALL: usize = 0x01be_3fc7;
+const HUD_DRAW: usize = 0x02a5_2d80;
+/// The list's count (`0x18`) and room, as `0x2a52d80` reads them.
+const HUD_DRAW_COUNT: usize = 0x18;
+const HUD_DRAW_ROOM: usize = 6;
+
+/// What one drawn icon list holds, for the log and the summary.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HudDraw {
+    keyboard: bool,
+    count: u8,
+    icons: [u32; HUD_DRAW_ROOM],
+}
+
+/// Appends the native key caps seen on the HUD path (the 5 s summary).
+static HUD_KEY_ICONS: AtomicU64 = AtomicU64::new(0);
+/// Calls of the HUD's source icon function (the 5 s summary): 0 means the
+/// gameplay help prompts do not use this path on this build/screen.
+static HUD_ICON_CALLS: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
 // The log.
 // ---------------------------------------------------------------------------
 
@@ -1537,7 +1962,18 @@ fn summary_if_due() {
         return;
     }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if log.walks == 0 && log.lookups == 0 && log.gameplay_lookups == 0 {
+    let hud_key_icons = HUD_KEY_ICONS.swap(0, Ordering::Relaxed);
+    let hud_icon_calls = HUD_ICON_CALLS.swap(0, Ordering::Relaxed);
+    let hud_action_calls = HUD_ACTION_CALLS.swap(0, Ordering::Relaxed);
+    let hud_item_calls = HUD_ITEM_CALLS.swap(0, Ordering::Relaxed);
+    let hud_draw_calls = HUD_DRAW_CALLS.swap(0, Ordering::Relaxed);
+    let hud_draw_pad = HUD_DRAW_PAD.swap(0, Ordering::Relaxed);
+    let hud_draw_key = HUD_DRAW_KEY.swap(0, Ordering::Relaxed);
+    let hud_desc_calls = HUD_DESC_CALLS.swap(0, Ordering::Relaxed);
+    let hud_sprite_calls = HUD_SPRITE_CALLS.swap(0, Ordering::Relaxed);
+    let hud_sprite_key = HUD_SPRITE_KEY.swap(0, Ordering::Relaxed);
+    let hud_sprite_pad = HUD_SPRITE_PAD.swap(0, Ordering::Relaxed);
+    if log.walks == 0 && log.lookups == 0 && log.gameplay_lookups == 0 && hud_icon_calls == 0 && hud_action_calls == 0 && hud_item_calls == 0 && hud_draw_calls == 0 && hud_desc_calls == 0 && hud_sprite_calls == 0 {
         return;
     }
     let lines = log.seen.len();
@@ -1583,6 +2019,17 @@ fn summary_if_due() {
         gameplay_lookups,
         moved_first,
         active_moved,
+        hud_key_icons,
+        hud_icon_calls,
+        hud_action_calls,
+        hud_item_calls,
+        hud_draw_calls,
+        hud_draw_pad,
+        hud_draw_key,
+        hud_desc_calls,
+        hud_sprite_calls,
+        hud_sprite_key,
+        hud_sprite_pad,
         actions,
         lines_in_run = lines,
         device = match LAST_DEVICE.load(Ordering::Relaxed) {
@@ -1625,11 +2072,16 @@ pub unsafe fn install(base: usize) {
     if !larp_game::prompts::native_requested() {
         return;
     }
-    let checks: [(&str, usize, &[u8]); 6] = [
+    let checks: [(&str, usize, &[u8]); 11] = [
         ("22d9860 (an item's combined icon)", COMBINED, &COMBINED_CODE),
         ("1b4e3d0 (an action's icons)", PAIR_ICONS, &PAIR_ICONS_CODE),
         ("1b4e4a0 (the walk of an action's sources)", SOURCES, &SOURCES_CODE),
         ("1b4e7c0 (a source's icon)", ICON, &ICON_CODE),
+        ("22d6900 (an action's HUD icons)", HUD_ACTION, &HUD_ACTION_CODE),
+        ("22d6f20 (an item's sources, HUD)", HUD_ITEM, &HUD_ITEM_CODE),
+        ("22d7000 (the HUD's source icon)", HUD_ICON, &HUD_ICON_CODE),
+        ("5b6c900 (the HUD's input-icon name)", HUD_DESC, &HUD_DESC_CODE),
+        ("5de0c60 (the HUD's k_%u_0 sprite name)", HUD_SPRITE, &HUD_SPRITE_CODE),
         ("50c420 (an action's first binding)", FIRST_BINDING, &FIRST_BINDING_CODE),
         ("3d3f80 (an action's bindings)", BINDINGS, &BINDINGS_CODE),
     ];
@@ -1673,13 +2125,18 @@ pub unsafe fn install(base: usize) {
     }
     // The binding hooks go in first: `0x3d3f80` acts only when `0x50c420`
     // armed it, and `0x50c420` arms only for the lookups above.
-    let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 6] = [
+    let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 11] = [
         ("3d3f80", BINDINGS, &BINDINGS_PROLOGUE, bindings_hook as *const () as usize, &ORIGINAL_BINDINGS),
         ("50c420", FIRST_BINDING, &FIRST_BINDING_PROLOGUE, first_binding_entry as *const () as usize, &ORIGINAL_FIRST_BINDING),
         ("22d9860", COMBINED, &COMBINED_PROLOGUE, combined_hook as *const () as usize, &ORIGINAL_COMBINED),
         ("1b4e3d0", PAIR_ICONS, &PAIR_ICONS_PROLOGUE, pair_icons_hook as *const () as usize, &ORIGINAL_PAIR_ICONS),
         ("1b4e4a0", SOURCES, &SOURCES_PROLOGUE, sources_hook as *const () as usize, &ORIGINAL_SOURCES),
         ("1b4e7c0", ICON, &ICON_PROLOGUE, icon_hook as *const () as usize, &ORIGINAL_ICON),
+        ("22d6900", HUD_ACTION, &HUD_ACTION_PROLOGUE, hud_action_hook as *const () as usize, &ORIGINAL_HUD_ACTION),
+        ("22d6f20", HUD_ITEM, &HUD_ITEM_PROLOGUE, hud_item_hook as *const () as usize, &ORIGINAL_HUD_ITEM),
+        ("22d7000", HUD_ICON, &HUD_ICON_PROLOGUE, hud_icon_hook as *const () as usize, &ORIGINAL_HUD_ICON),
+        ("5b6c900", HUD_DESC, &HUD_DESC_PROLOGUE, hud_desc_hook as *const () as usize, &ORIGINAL_HUD_DESC),
+        ("5de0c60", HUD_SPRITE, &HUD_SPRITE_PROLOGUE, hud_sprite_hook as *const () as usize, &ORIGINAL_HUD_SPRITE),
     ];
     for (what, rva, prologue, hook, original) in hooks {
         // SAFETY: the caller's promise; whole instructions without branches
@@ -1691,6 +2148,18 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
+    // The one place every button picture is made (`0x1be3fc7` calls
+    // `0x2a52d80`): counts and names what the game draws, whichever lookup
+    // filled the list. Not fatal: the action paths above are placed already.
+    let rel = (HUD_DRAW as i64 - (HUD_DRAW_CALL as i64 + 5)) as i32;
+    let mut draw_call = [0xE8u8; 5];
+    draw_call[1..].copy_from_slice(&rel.to_le_bytes());
+    if let Err(e) = unsafe { larp_loader::call_site(base + HUD_DRAW_CALL, &draw_call, hud_draw_hook as *const () as usize) } {
+        tracing::warn!(
+            error = %e,
+            "prompt icons: the HUD's icon draw (0x1be3fc7) was not hooked: its lists are not counted"
+        );
+    }
     ACTIVE.store(true, Ordering::Release);
     // SAFETY: the caller's promise.
     unsafe { install_stick_hud(base) };
@@ -1698,6 +2167,10 @@ pub unsafe fn install(base: usize) {
         pair_icons = format_args!("{:#x}", PREFERRED + PAIR_ICONS),
         sources = format_args!("{:#x}", PREFERRED + SOURCES),
         icon = format_args!("{:#x}", PREFERRED + ICON),
+        hud_icon = format_args!("{:#x}", PREFERRED + HUD_ICON),
+        hud_draw = format_args!("{:#x}", PREFERRED + HUD_DRAW_CALL),
+        hud_desc = format_args!("{:#x}", PREFERRED + HUD_DESC),
+        hud_sprite = format_args!("{:#x}", PREFERRED + HUD_SPRITE),
         first_binding = format_args!("{:#x}", PREFERRED + FIRST_BINDING),
         bindings = format_args!("{:#x}", PREFERRED + BINDINGS),
         icon_lookups = ICON_LOOKUPS.len(),
@@ -1737,6 +2210,61 @@ mod tests {
         assert!(!is_key_or_mouse(0x2000));
         assert!(!is_key_or_mouse(0x3005));
         assert!(!is_key_or_mouse(0xf000));
+    }
+
+    /// The gameplay HUD's icon function gets a source parameter, not an
+    /// action: only a key or the mouse, and only with the keyboard and mouse
+    /// in use, is drawn here; a pad source and `f000` keep the title's.
+    #[test]
+    fn the_hud_draws_its_key_caps_only_for_keys_while_the_keyboard_is_in_use() {
+        use super::hud_key_wanted;
+        assert!(hud_key_wanted(true, 0x57)); // KEY_W
+        assert!(hud_key_wanted(true, 0x1b)); // KEY_ESCAPE
+        assert!(hud_key_wanted(true, 0x100a)); // MOUSE_X
+        assert!(!hud_key_wanted(false, 0x57));
+        assert!(!hud_key_wanted(true, 0x3000)); // PAD_LUP
+        assert!(!hud_key_wanted(true, 0x3011)); // PAD_LY
+        assert!(!hud_key_wanted(true, 0xf000));
+    }
+
+    /// The HUD list takes at most the title's six icons (its own append's
+    /// bound); the seventh is refused so no memory past the list is written.
+    #[test]
+    fn the_hud_list_appends_six_icons_at_most() {
+        use super::{HUD_LIST_COUNT, HUD_LIST_ROOM, HUD_ENTRY_BYTES, append_hud_icon};
+        let mut list = [0u8; HUD_LIST_COUNT + HUD_LIST_ROOM as usize * HUD_ENTRY_BYTES + 8];
+        let base = list.as_mut_ptr() as usize;
+        for i in 0..HUD_LIST_ROOM as i32 {
+            assert!(append_hud_icon(base, 0x100 + i), "icon {i}");
+        }
+        assert!(!append_hud_icon(base, 0x200));
+        // SAFETY: the test's own array.
+        unsafe {
+            assert_eq!(((base + HUD_LIST_COUNT) as *const u32).read_unaligned(), HUD_LIST_ROOM);
+            assert_eq!((base as *const i32).read_unaligned(), 0x100);
+            assert_eq!(((base + 5 * HUD_ENTRY_BYTES) as *const i32).read_unaligned(), 0x105);
+        }
+    }
+
+    /// The HUD's draw reads the same list layout its icon paths fill: the
+    /// count at `+0x18`, the icon numbers at `+0` (at most six).
+    #[test]
+    fn the_hud_draw_reads_the_icon_list_the_title_fills() {
+        use super::{HUD_DRAW_COUNT, hud_draw_icons};
+        let mut list = [0u8; 0x40];
+        // SAFETY: the test's own array.
+        unsafe {
+            let at = list.as_mut_ptr() as usize;
+            (at as *mut u32).write_unaligned(30); // A
+            (at as *mut u32).add(1).write_unaligned(0x110); // key cap
+            ((at + HUD_DRAW_COUNT) as *mut u32).write_unaligned(2);
+        }
+        let (count, icons) = hud_draw_icons(list.as_ptr() as usize).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(&icons[..2], &[30, 0x110]);
+        // A count past the room is clamped: nothing past the six is read.
+        unsafe { ((list.as_ptr() as usize + HUD_DRAW_COUNT) as *mut u32).write_unaligned(99) };
+        assert_eq!(hud_draw_icons(list.as_ptr() as usize).unwrap().0, 6);
     }
 
     /// A prompt's icon set is the device of the last real input, decided at

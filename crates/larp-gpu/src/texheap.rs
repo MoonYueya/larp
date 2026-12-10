@@ -63,8 +63,28 @@ unsafe extern "C" {
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// such heaps. Smaller than the allocator's own 64 MB: the space left in a
+/// heap is a piece of it that cannot be given back until the whole heap is
+/// empty (`larp_d3d12ma_release_empty`), and a title streaming textures in
+/// and out pins the room around each one. Measured on this title, same scene,
+/// 3500-3999 draws a frame: 64 MB held 2.0 GB the card had nothing in and ran
+/// 24.6-25.3 fps; 16 MB held 0.78-1.0 GB at 25.6 fps; 4 MB held 1.37 GB (more
+/// heaps, each with its own room) and fell to 21.9 fps, so 16 MB is the one
+/// kept. A texture larger than this still gets a heap of its own size.
+pub(crate) const BLOCK: u64 = 16 << 20;
+
+/// The time a texture's placement in a heap took on the title's thread (the
+/// allocator's own allocation and the host's placed resource, which may make a
+/// 16 MB heap), and of them the placements that made a heap: the synchronous
+/// kernel work of a streaming burst. For the always-on line of the frame line.
+static PLACE_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static HEAPS_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What placements took since the last call: `[calls, ns, most]`, and how many
+/// of them made a heap.
+pub(crate) fn take_slow() -> ([u64; 3], u64) {
+    (PLACE_TIME.take(), HEAPS_GROWN.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -122,6 +142,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    let began = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -137,6 +158,10 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    PLACE_TIME.add(began.elapsed().as_nanos() as u64);
+    if made.is_ok() && how & 8 != 0 {
+        HEAPS_GROWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

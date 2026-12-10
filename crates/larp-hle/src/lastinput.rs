@@ -204,10 +204,68 @@ fn real(param: u32, flags: u32, value: f32) -> Option<&'static str> {
         0..=0xff => (flags & PRESSED != 0).then_some("keyboard+mouse"),
         0x1000..=0x1007 => (flags & PRESSED != 0).then_some("keyboard+mouse"),
         0x1008..=0x100b => (value != 0.0).then_some("keyboard+mouse"),
+        // The cursor is an absolute position the keyboard+mouse device sends
+        // whenever it changes (not a movement count): it is input only when
+        // the position changed (`cursor_moved`).
         0x2000 | 0x2001 => Some("keyboard+mouse"),
         0x3000..=0x3013 => (flags & PRESSED != 0 || value.abs() >= PAST_HALF).then_some("pad"),
         _ => None,
     }
+}
+
+/// Whether a cursor event is a real input: the position changed since the
+/// last one. The title's sender deduplicates its stored value, but a repeat
+/// (or the first poll, which only names where the cursor already was) must
+/// not make the device in use the keyboard and mouse every frame.
+fn cursor_changed(prev: u32, now: u32) -> bool {
+    prev != u32::MAX && prev != now
+}
+
+/// The last `CURSOR_X` and `CURSOR_Y` value bits (`u32::MAX` = none yet).
+static LAST_CURSOR: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
+
+fn note_cursor(param: u32, value: f32) -> bool {
+    let at = usize::from(param == 0x2001);
+    let now = value.to_bits();
+    let prev = LAST_CURSOR[at].swap(now, Ordering::Relaxed);
+    cursor_changed(prev, now)
+}
+
+/// Whether a pad-kind event is the keyboard's stand-in pad rather than a
+/// host pad: no host pad pressed anything in its activity window.
+fn is_echo(kind: &str, host_pad_recent: bool) -> bool {
+    kind == "pad" && !host_pad_recent
+}
+
+/// How soon after a key a pad button can be the title's own echo of it.
+const PAD_ECHO_US: u64 = 100_000;
+/// The last key the keyboard+mouse device sent, and when.
+static LAST_KEY_VK: AtomicU32 = AtomicU32::new(0);
+static LAST_KEY_US: AtomicU64 = AtomicU64::new(0);
+/// Pad-button events ignored as the title's echo of a key.
+static PAD_ECHOES: AtomicU64 = AtomicU64::new(0);
+/// How many were ignored since the last read.
+pub(crate) fn take_pad_echoes() -> u64 {
+    PAD_ECHOES.swap(0, Ordering::Relaxed)
+}
+
+/// Whether `pad_param` is a button whose action the keyboard's `vk` also
+/// binds: the title sends the key and the pad's button of one menu action
+/// together (Esc/Start, Space/X, Esc/B, Shift/Y ...). The key is the player's
+/// input; the pad button is the title's own echo of it, and must not take the
+/// prompts' device (the menu's icons are made at that moment and kept).
+fn pad_echo_of_key(pad_param: u32, vk: u32) -> bool {
+    if !(0x3000..=0x300f).contains(&pad_param) || vk > 0xff {
+        return false;
+    }
+    let name = crate::inputnames::param_label(pad_param);
+    crate::keymap::bindings().iter().any(|b| {
+        b.pad.split('/').next() == Some(name.as_str())
+            && b.keys.iter().flatten().any(|&k| {
+                k == vk || (k == crate::keymap::KEY_ESCAPE && vk == crate::keymap::KEY_ESC_GAME)
+                    || (k == crate::keymap::KEY_ESC_GAME && vk == crate::keymap::KEY_ESCAPE)
+            })
+    })
 }
 
 fn write(value: u32, why: &'static str) {
@@ -243,6 +301,8 @@ fn publish(kind: u8, source: u32, why: &'static str) {
             frame = larp_gpu::frame::current(),
             "last input: the prompts' device follows the last real input"
         );
+        // The Windows arrow follows the device too (`gameinput::mouse`).
+        crate::modules::gameinput::mouse::pad_device_changed(kind == KIND_KEYBOARD);
     }
 }
 
@@ -304,6 +364,11 @@ unsafe extern "C" fn listener_hook(mapper: usize, event: *const u32) {
     let Some(kind) = real(param, flags, value) else {
         return;
     };
+    // The cursor is an absolute position, sent whenever it changes: without
+    // the change it is the title's own poll, not the player's input.
+    if matches!(param, 0x2000 | 0x2001) && !note_cursor(param, value) {
+        return;
+    }
     // A key or the mouse is the keyboard+mouse device's input, whichever
     // device byte its sender stamped (`crate::menumappings` sends the mouse
     // with the pad's), unless `LARP_NATIVE_KBM_AS_PAD=1` asks the pad's.
@@ -314,12 +379,43 @@ unsafe extern "C" fn listener_hook(mapper: usize, event: *const u32) {
     if !listed(source & 0xff) {
         return;
     }
+    // The last key the keyboard+mouse device sent: the title repeats a menu
+    // key as the pad's button of the same action a fraction of a millisecond
+    // later (Esc/Start, Space/X, Esc/B, Shift/Y). The key is the player's;
+    // the pad's button is the title's own echo and must not choose the pad
+    // for the prompts (the menu's icons are made at that moment and kept).
+    if kind == "keyboard+mouse" && param < 0x100 {
+        LAST_KEY_VK.store(param, Ordering::Relaxed);
+        LAST_KEY_US.store(now_us().max(1), Ordering::Relaxed);
+    }
+    if kind == "pad" {
+        let last = LAST_KEY_US.load(Ordering::Relaxed);
+        let vk = LAST_KEY_VK.load(Ordering::Relaxed);
+        if last != 0
+            && now_us().saturating_sub(last) <= PAD_ECHO_US
+            && pad_echo_of_key(param, vk)
+        {
+            let seen = PAD_ECHOES.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen <= 8 {
+                tracing::info!(
+                    pad = %param_label(param),
+                    key = %param_label(vk),
+                    frame = larp_gpu::frame::current(),
+                    "last input: a pad button right after its key is the title's echo (the key already chose the device)"
+                );
+            }
+            return;
+        }
+    }
     // The keyboard's stand-in pad's echo of a key or the mouse is the
     // keyboard and mouse's own input, though the title's value is not
     // written for it (the echo left out). The prompts' device must still
     // follow it (`LARP_PROMPT_DEVICE=auto`), so the kind is published here
-    // and not only with the value.
-    let echo = kind == "pad" && stand_in_echoes() && !crate::modules::gameinput::host_pad_recent();
+    // and not only with the value. A pad event while no host pad has pressed
+    // anything in the last 0.3 s (`gameinput::host_pad_recent`) can only be
+    // the stand-in pad's: the host pads are read every poll before the mapper
+    // sees their state, so their own presses always mark that window first.
+    let echo = is_echo(kind, crate::modules::gameinput::host_pad_recent());
     if echo {
         // The keyboard and mouse's own input: the prompts' device follows it.
         publish(KIND_KEYBOARD, param << 8, "the stand-in pad's echo: the keyboard and mouse (not a real pad)");
@@ -414,7 +510,48 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{KIND_KEYBOARD, KIND_NONE, KIND_PAD, real, stick_takes_device};
+    use super::{KIND_KEYBOARD, KIND_NONE, KIND_PAD, cursor_changed, is_echo, pad_echo_of_key, real, stick_takes_device};
+
+    /// A pad button right after its key is the title's echo of it: the key
+    /// already chose the device, so the pad's button must not flip it (the
+    /// menu's icons are made at that moment and kept). A stick is not a
+    /// button, and a key with no such action does not pair.
+    #[test]
+    fn a_pad_button_right_after_its_key_is_the_titles_echo() {
+        // The settings screen's bottom bar: 全部还原 (Shift/Y), 还原默认设置
+        // (Space/X), 返回 (Esc/B), and the pause (Esc/Start).
+        assert!(pad_echo_of_key(0x3004, 0xa0)); // PAD_RUP + KEY_LSHIFT
+        assert!(pad_echo_of_key(0x3007, 0x20)); // PAD_RLEFT + KEY_SPACE
+        assert!(pad_echo_of_key(0x3005, 0x1b)); // PAD_RRIGHT + KEY_ESCAPE
+        assert!(pad_echo_of_key(0x300f, 0x1b)); // PAD_START + KEY_ESCAPE
+        // Esc outside the menus reaches the mapper as 0xE8.
+        assert!(pad_echo_of_key(0x300f, 0xe8));
+        // A stick axis is not a button; Up is not the pause's key.
+        assert!(!pad_echo_of_key(0x3011, 0x26));
+        assert!(!pad_echo_of_key(0x300f, 0x26));
+    }
+
+    /// The cursor is an absolute position: only a change is input; the first
+    /// poll and a repeated value are not, so the title's own polling cannot
+    /// make the keyboard and mouse the device every frame.
+    #[test]
+    fn only_a_changed_cursor_position_is_an_input() {
+        assert!(!cursor_changed(u32::MAX, 0.5f32.to_bits()));
+        let first = 0.5f32.to_bits();
+        assert!(!cursor_changed(first, first));
+        assert!(cursor_changed(first, 0.75f32.to_bits()));
+        assert!(cursor_changed(first, 0.0f32.to_bits()));
+    }
+
+    /// A pad-kind event is the keyboard's stand-in pad unless a host pad
+    /// pressed something in its window: the stand-in pad's axes are built
+    /// from the keyboard, so they must keep the prompts on the keyboard.
+    #[test]
+    fn a_pad_event_with_no_host_pad_behind_it_is_the_stand_ins_echo() {
+        assert!(is_echo("pad", false));
+        assert!(!is_echo("pad", true));
+        assert!(!is_echo("keyboard+mouse", false));
+    }
 
     /// A pad's stick axis takes the prompts' device only when the pad already
     /// has it, the keyboard and mouse were never used, or they have been

@@ -121,15 +121,23 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
     } else {
+        D3D12MA::Pool* pool = heaps->pools[on_small ? 2 : target];
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = pool;
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        // Whether this placement makes a heap: the pools of a fixed heap size make one only when
+        // no block there has room, and that `CreateHeap` is the synchronous kernel work the layer
+        // counts (`how` bit 8) to tell a streaming burst's cost from a placement into a heap there.
+        D3D12MA::Statistics before = {}, after = {};
+        pool->GetStatistics(&before);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
+        pool->GetStatistics(&after);
+        if (SUCCEEDED(hr) && after.BlockCount > before.BlockCount) *how |= 8;
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));

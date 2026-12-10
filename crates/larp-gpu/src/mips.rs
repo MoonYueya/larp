@@ -1611,6 +1611,39 @@ struct Store {
 /// start.
 static EMPTY_HEAPS_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The time a submission's look at the card's memory took ([`Store::trim`],
+/// on the title's submit thread through `crate::host::Host::mips_send`), the
+/// time of the kept textures it dropped, and of the empty heaps it gave back
+/// (`crate::texheap::release_empty`, whose release of a 16 MB heap is
+/// synchronous kernel work).
+static TRIM_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static DROP_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+static EMPTY_TIME: crate::cardmem::Timed = crate::cardmem::Timed::new();
+
+/// Kept textures dropped since the last line, and their bytes. Kept in every
+/// build: the per-frame counts of [`FRAME`] are diagnostics only, and this is
+/// what says whether a drop burst could be a stall.
+static SLOW_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SLOW_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Streamed-texture heaps given back since the last line, in every build (the
+/// diagnostics line takes [`EMPTY_HEAPS_RELEASED`] instead).
+static SLOW_EMPTY_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// What work on the title's threads took since the last call, for the
+/// always-on line of the frame line: `[[calls, ns, most]; 3]` of the trims,
+/// the drops and the empty heaps given back, and the textures dropped with
+/// their bytes and the heaps given back.
+pub(crate) fn take_slow() -> ([[u64; 3]; 3], [u64; 3]) {
+    (
+        [TRIM_TIME.take(), DROP_TIME.take(), EMPTY_TIME.take()],
+        [
+            SLOW_DROPPED.swap(0, Relaxed),
+            SLOW_DROPPED_BYTES.swap(0, Relaxed),
+            SLOW_EMPTY_HEAPS.swap(0, Relaxed),
+        ],
+    )
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -1690,6 +1723,13 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        let began = std::time::Instant::now();
+        self.trim_inner();
+        TRIM_TIME.add(began.elapsed().as_nanos() as u64);
+    }
+
+    /// [`Store::trim`]'s work; the caller times it.
+    fn trim_inner(&mut self) {
         let frame = crate::frame::current();
         if self.kept.is_empty() {
             // Nothing kept, but the streamed textures' heaps may hold empty heaps of their own
@@ -1720,12 +1760,23 @@ impl Store {
         if asked == 0 {
             return;
         }
-        // The streamed textures' heaps' free space is a heap in use for the allocator until it is
-        // empty: an empty one is given back here, so a rush that made heaps does not hold the
-        // card after it passes.
-        crate::texheap::release_empty();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        if free < asked {
+            // The streamed textures' heaps' free space is a heap in use for the allocator until it
+            // is empty: an empty one is given back here, so a rush that made heaps does not hold
+            // the card after it passes. Only when the free space there is falls short of what the
+            // budget asks for: the release is synchronous kernel work on this thread, and doing it
+            // when the free space there is already enough holds nothing back.
+            let began = std::time::Instant::now();
+            let released = crate::texheap::release_empty();
+            EMPTY_TIME.add(began.elapsed().as_nanos() as u64);
+            if released != 0 {
+                SLOW_EMPTY_HEAPS.fetch_add(u64::from(released), Relaxed);
+            }
+            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+            free = heaps.saturating_sub(taken) + going;
+        }
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -1746,9 +1797,12 @@ impl Store {
         if !over {
             return;
         }
+        let began = std::time::Instant::now();
         let released = crate::texheap::release_empty();
+        EMPTY_TIME.add(began.elapsed().as_nanos() as u64);
         if released != 0 {
             EMPTY_HEAPS_RELEASED.fetch_add(u64::from(released), std::sync::atomic::Ordering::Relaxed);
+            SLOW_EMPTY_HEAPS.fetch_add(u64::from(released), Relaxed);
         }
     }
 
@@ -1763,6 +1817,15 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let began = std::time::Instant::now();
+        let dropped = self.drop_oldest_inner(frame);
+        DROP_TIME.add(began.elapsed().as_nanos() as u64);
+        dropped
+    }
+
+    /// [`Store::drop_oldest`]'s work; the caller times it (the texture's host
+    /// object may go with this call, which is the kernel's to release).
+    fn drop_oldest_inner(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1771,6 +1834,8 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        SLOW_DROPPED.fetch_add(1, Relaxed);
+        SLOW_DROPPED_BYTES.fetch_add(s.bytes, Relaxed);
         Some(s.bytes)
     }
 }

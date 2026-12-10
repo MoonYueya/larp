@@ -28,6 +28,15 @@ struct Tally {
     structured: usize,
     vector: usize,
     guarded: usize,
+    /// The same by stage (vector instructions, those of them guarded, DXIL bytes emitted).
+    vector_stage: BTreeMap<HwStage, (usize, usize, usize)>,
+    /// Per stage, per program: which 10% band its guard rate (guarded over vector
+    /// instructions) falls in, 0..=10, index 10 being every one.
+    guard_bands: BTreeMap<HwStage, [usize; 11]>,
+    /// Guards by how many atoms their condition is a function of (0, 1, 2, 3 and over).
+    guard_support: BTreeMap<HwStage, [usize; 4]>,
+    /// The one atom of a one-atom guard, by kind.
+    guard_atom: BTreeMap<HwStage, BTreeMap<&'static str, usize>>,
     /// Guards that read a mask the pass cannot see into.
     opaque: usize,
     lane_branches: usize,
@@ -112,6 +121,30 @@ impl Tally {
         self.structured += other.structured;
         self.vector += other.vector;
         self.guarded += other.guarded;
+        for (stage, (v, g, b)) in other.vector_stage {
+            let e = self.vector_stage.entry(stage).or_default();
+            e.0 += v;
+            e.1 += g;
+            e.2 += b;
+        }
+        for (stage, bands) in other.guard_bands {
+            let e = self.guard_bands.entry(stage).or_default();
+            for (a, b) in e.iter_mut().zip(bands) {
+                *a += b;
+            }
+        }
+        for (stage, support) in other.guard_support {
+            let e = self.guard_support.entry(stage).or_default();
+            for (a, b) in e.iter_mut().zip(support) {
+                *a += b;
+            }
+        }
+        for (stage, atoms) in other.guard_atom {
+            let e = self.guard_atom.entry(stage).or_default();
+            for (k, n) in atoms {
+                *e.entry(k).or_default() += n;
+            }
+        }
         self.opaque += other.opaque;
         self.lane_branches += other.lane_branches;
         self.uniform_branches += other.uniform_branches;
@@ -260,6 +293,36 @@ pub fn run(
         t.lane_branches,
         t.uniform_branches
     );
+    for (stage, (v, g, b)) in &t.vector_stage {
+        println!(
+            "             {:<10} {v} vector instructions, {g} guarded ({:.1}%), {:.1} MB of DXIL",
+            format!("{stage:?}"),
+            if *v == 0 { 0.0 } else { 100.0 * *g as f64 / *v as f64 },
+            *b as f64 / (1024.0 * 1024.0),
+        );
+        if let Some(bands) = t.guard_bands.get(stage) {
+            let n: usize = bands.iter().sum();
+            println!(
+                "                       guarded programs: {} none, {} under 10%, {} 10-50%, \
+                 {} 50% and over (of {n})",
+                bands[0],
+                bands[1],
+                bands[2..6].iter().sum::<usize>(),
+                bands[6..].iter().sum::<usize>(),
+            );
+        }
+        if let Some(support) = t.guard_support.get(stage) {
+            println!(
+                "                       guards by atoms: {} none, {} one, {} two, {} three and \
+                 over; one-atom guards: {:?}",
+                support[0],
+                support[1],
+                support[2],
+                support[3],
+                t.guard_atom.get(stage).cloned().unwrap_or_default(),
+            );
+        }
+    }
     println!(
         "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
          {} scalar accesses; {} with a computed term)",
@@ -332,6 +395,13 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // Diagnostics: only the containers named (`LARP_TRANSLATE_ONLY`), one hash a line.
+    #[cfg(feature = "diagnostics")]
+    if let Some(only) = only_hashes()
+        && !only.contains(hash.as_str())
+    {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -418,6 +488,9 @@ fn translate_program(
             let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+            // (read by the diagnostics build's dump of guard-heavy programs)
+            #[cfg(feature = "diagnostics")]
+            let mut guard_rate = None;
             // Per-lane descriptors are traced on the per-lane form; its
             // failure is listed after the resources' and I/O's.
             let structured = structure::structure(&program);
@@ -459,7 +532,11 @@ fn translate_program(
             }
             let structured = match structured {
                 Ok(s) => {
-                    tally_structured(&program, &s, t);
+                    let _rate = tally_structured(&program, &s, t, p.stage);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        guard_rate = Some(_rate);
+                    }
                     Some(s)
                 }
                 Err(e) => {
@@ -479,6 +556,36 @@ fn translate_program(
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        t.vector_stage.entry(p.stage).or_default().2 += shader.dxil.len();
+                        // Diagnostics: a census of the console program's own instructions
+                        // (`LARP_TRANSLATE_OPS`), one CSV line a program.
+                        #[cfg(feature = "diagnostics")]
+                        if ops_wanted() {
+                            ops_census(&program, &shader, &hash, p.stage);
+                        }
+                        // Diagnostics: a guard-heavy pixel or compute program's DXIL, for
+                        // counting its instructions with `dxc -dumpbin`
+                        // (`LARP_TRANSLATE_DUMP=<dir>`; `LARP_TRANSLATE_DUMP_CS=1` takes
+                        // compute too).
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(dir) = dump_dir()
+                            && let Some((v, g)) = guard_rate
+                            && (p.stage == HwStage::Ps || (p.stage == HwStage::Cs && dump_cs()))
+                            && v >= 32
+                            && g > 0
+                            && DUMPED.fetch_add(1, Ordering::Relaxed) < DUMP_LIMIT
+                        {
+                            let name = format!(
+                                "{hash}-{:x}.{}.dxil",
+                                program.blocks[0].offset,
+                                match p.stage {
+                                    HwStage::Ps => "ps",
+                                    HwStage::Cs => "cs",
+                                    _ => "x",
+                                }
+                            );
+                            let _ = std::fs::write(std::path::Path::new(&dir).join(name), &shader.dxil);
+                        }
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -788,20 +895,49 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
     t.unlisted += traced.difference(&listed).count();
 }
 
-fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally) {
+fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally, stage: HwStage) -> (usize, usize) {
     t.structured += 1;
+    let (mut pvec, mut pguarded) = (0usize, 0usize);
     for (block, guards) in program.blocks.iter().zip(&s.guards) {
-        t.vector += block
+        let vector = block
             .insts
             .iter()
             .filter(|i| i.read(ir::Reg::S(ir::EXEC)).is_some())
             .count();
+        t.vector += vector;
+        pvec += vector;
+        let mut guarded_here = 0;
         for &g in guards.iter().flatten() {
             t.guarded += 1;
+            pguarded += 1;
+            guarded_here += 1;
             let support = s.bools.support(g);
             t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
+            t.guard_support.entry(stage).or_default()[support.len().min(3)] += 1;
+            if let [atom] = support[..] {
+                let kind = match atom {
+                    Atom::Lane(_) => "Lane",
+                    Atom::Uniform(_) => "Uniform",
+                    Atom::Phi(_) => "Phi",
+                    Atom::Quad(_) => "Quad",
+                    Atom::QuadLive(_) => "QuadLive",
+                    Atom::Opaque(..) => "Opaque",
+                    Atom::Constant(_) => "Constant",
+                };
+                *t.guard_atom.entry(stage).or_default().entry(kind).or_default() += 1;
+            }
         }
+        let by_stage = t.vector_stage.entry(stage).or_default();
+        by_stage.0 += vector;
+        by_stage.1 += guarded_here;
     }
+    // Which tenth of its vector instructions the program has a guard on.
+    let band = if pvec == 0 {
+        0
+    } else {
+        (10 * pguarded / pvec).min(10)
+    };
+    t.guard_bands.entry(stage).or_default()[band] += 1;
     for exit in &s.exits {
         if let LaneExit::Branch { when, .. } = *exit {
             if s.bools
@@ -815,6 +951,147 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             }
         }
     }
+    (pvec, pguarded)
+}
+
+/// With `feature = "diagnostics"`: print what each program asks of memory
+/// (`LARP_TRANSLATE_OPS`), to compare with the DXIL's fetch counts.
+#[cfg(feature = "diagnostics")]
+fn ops_wanted() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_TRANSLATE_OPS").is_some_and(|v| v != "0"))
+}
+
+/// With `feature = "diagnostics"`: one CSV census line per emitted program
+/// (`LARP_TRANSLATE_OPS`): instructions, blocks, back edges and the families the
+/// instruction names fall in.
+#[cfg(feature = "diagnostics")]
+fn ops_census(program: &ir::Program, shader: &emit::HostShader, hash: &str, stage: HwStage) {
+    use std::collections::HashMap;
+    let (mut insts, mut blocks, mut back) = (0usize, 0usize, 0usize);
+    let (mut load, mut sample, mut smem, mut wave) = (0usize, 0usize, 0usize, 0usize);
+    let (mut lds, mut barrier, mut atomic, mut alu, mut addr) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // (opcode family, the VGPR values its address reads) -> how many loads did it
+    let mut seen: HashMap<(&'static str, Vec<u32>), usize> = HashMap::new();
+    let mut dup = 0usize;
+    for (b, block) in program.blocks.iter().enumerate() {
+        blocks += 1;
+        insts += block.insts.len();
+        for s in block.exit.successors() {
+            back += usize::from(s <= b);
+        }
+        for i in &block.insts {
+            let n = i.name();
+            if n.starts_with("ds_") {
+                lds += 1;
+            } else if n.contains("atomic") {
+                atomic += 1;
+            } else if n == "s_barrier" {
+                barrier += 1;
+            } else if n.contains("bpermute")
+                || n.contains("swizzle")
+                || n.contains("permlane")
+                || n.contains("mbcnt")
+                || n.contains("ballot")
+                || n.contains("readlane")
+                || n.contains("writelane")
+                || n.starts_with("s_wqm")
+            {
+                wave += 1;
+            } else if n.starts_with("image_sample") {
+                sample += 1;
+            } else if n.starts_with("buffer_load")
+                || n.starts_with("image_load")
+                || n.starts_with("global_load")
+                || n.starts_with("flat_load")
+            {
+                load += 1;
+                let family = if n.starts_with("buffer_load") {
+                    "buffer_load"
+                } else if n.starts_with("image_load") {
+                    "image_load"
+                } else if n.starts_with("global_load") {
+                    "global_load"
+                } else {
+                    "flat_load"
+                };
+                let mut args: Vec<u32> =
+                    i.reads.iter().filter(|(r, _)| matches!(r, ir::Reg::V(_))).map(|(_, v)| v.0).collect();
+                args.sort_unstable();
+                args.dedup();
+                let count = seen.entry((family, args)).or_insert(0);
+                if *count > 0 {
+                    dup += 1;
+                }
+                *count += 1;
+            } else if n.starts_with("s_load") || n.starts_with("s_buffer_load") {
+                smem += 1;
+            } else if n.starts_with('v') {
+                alu += 1;
+                if n.starts_with("v_add")
+                    || n.starts_with("v_lshl")
+                    || n.starts_with("v_lshr")
+                    || n.starts_with("v_and")
+                    || n.starts_with("v_or")
+                {
+                    addr += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "census,{hash},{:?},{insts},{blocks},{back},{load},{dup},{sample},{smem},{wave},{lds},\
+         {barrier},{atomic},{alu},{addr},{},{},{},{}",
+        stage,
+        u8::from(program.wave64),
+        shader.dxil.len(),
+        shader.lds_meetings[0],
+        shader.lds_meetings[1],
+    );
+}
+
+/// With `feature = "diagnostics"`: dump compute programs too (`LARP_TRANSLATE_DUMP_CS`).
+#[cfg(feature = "diagnostics")]
+fn dump_cs() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_TRANSLATE_DUMP_CS").is_some_and(|v| v != "0"))
+}
+
+/// With `feature = "diagnostics"`: where to write a sample of guard-heavy pixel programs'
+/// DXIL for `dxc -dumpbin` to count their instructions (`LARP_TRANSLATE_DUMP`).
+#[cfg(feature = "diagnostics")]
+fn dump_dir() -> Option<String> {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("LARP_TRANSLATE_DUMP").ok().filter(|d| !d.is_empty()))
+        .clone()
+}
+
+#[cfg(feature = "diagnostics")]
+const DUMP_LIMIT: usize = 400;
+/// Programs dumped so far, over every thread.
+#[cfg(feature = "diagnostics")]
+static DUMPED: AtomicUsize = AtomicUsize::new(0);
+
+/// With `feature = "diagnostics"`: the container hashes to translate and nothing else
+/// (`LARP_TRANSLATE_ONLY`), so a scene's own programs can be measured alone.
+#[cfg(feature = "diagnostics")]
+fn only_hashes() -> Option<&'static HashSet<String>> {
+    use std::sync::OnceLock;
+    static SET: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let path = std::env::var("LARP_TRANSLATE_ONLY").ok().filter(|p| !p.is_empty())?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(
+            text.split_whitespace()
+                .map(|x| x.trim_start_matches("pixel").trim_start_matches("mesh").trim_start_matches("vertex").to_owned())
+                .filter(|x| x.len() >= 8)
+                .collect(),
+        )
+    })
+    .as_ref()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

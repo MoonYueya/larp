@@ -13,6 +13,15 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
+//! The list names every creation of the title, not what a session draws
+//! with: 88,709 creations in one cache's list, 3,328 pipelines draws asked
+//! for over its runs. A graphics pipeline no run drew is therefore left to
+//! its first draw ([`deferred_to_first_draw`]) rather than made for its
+//! blob at the start — some 6,400 of the 88,709 are made then, compute ones
+//! (all kept) and those drawn before among them. A run with no list of
+//! drawn pipelines yet (the first of a cache) makes every listed one, as
+//! before, and so does a preload run (`LARP_PRELOAD`).
+//!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
@@ -30,7 +39,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -432,11 +441,17 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        !preload_run() && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
+}
+
+/// `LARP_PRELOAD=1`: a run that makes the pipelines the list names to fill
+/// the cache and leaves before any input ([`preload_done`]). Its reading is
+/// the same as a normal run's ([`preload_asked`], which leaves the space in
+/// `set LARP_PRELOAD=0 && ...` out).
+fn preload_run() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
@@ -463,19 +478,34 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+/// The graphics pipelines draws of earlier runs asked for
+/// (`super::created::drawn`), or `None` when no run has left that list yet
+/// (the first run of a cache): what is left to its first draw
+/// ([`deferred_to_first_draw`]) and what is kept resident
+/// ([`drawn_before`]) is read from it.
+fn drawn_graphically() -> Option<&'static HashSet<String>> {
+    static DRAWN: OnceLock<Option<HashSet<String>>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
             let drawn = super::created::drawn();
+            if drawn.is_empty() {
+                tracing::info!(
+                    "pipelines: no list of the pipelines draws asked for yet, every listed one is made as before"
+                );
+                return None;
+            }
             tracing::info!(
                 count = drawn.len(),
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
-            drawn
+            Some(drawn)
         })
-        .contains(key)
+        .as_ref()
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_graphically().is_some_and(|drawn| drawn.contains(key))
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1286,18 +1316,80 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+/// What [`queue`] did with a pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Queued {
+    /// Handed to the workers.
+    Queued,
+    /// Left to its first draw ([`deferred_to_first_draw`]).
+    Deferred,
+    /// Left alone: made and released already, or a shader of it is skipped.
+    Left,
+}
+
+/// Hands `p` to the workers unless it is queued or made, one of its shaders
+/// is skipped (`LARP_SKIP_PIPELINES`), or it is left to its first draw
+/// ([`deferred_to_first_draw`]).
+fn queue(p: &Arc<Pending>) -> Queued {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
-        return;
+        return Queued::Left;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+    if super::skipped_shader(&p.shaders).is_some() || p.shaders.is_empty() {
+        return Queued::Left;
     }
+    if defers_to_first_draw(p) {
+        return Queued::Deferred;
+    }
+    start(p, QUEUED);
+    Queued::Queued
+}
+
+/// Whether `p` is left to its first draw ([`deferred_to_first_draw`]).
+fn defers_to_first_draw(p: &Pending) -> bool {
+    deferred_to_first_draw(
+        p.computes(),
+        p.base.is_some(),
+        p.world.load(Ordering::Relaxed),
+        keep_graphics_pipelines(),
+        preload_run(),
+        drawn_graphically(),
+        p.key(),
+    )
+}
+
+/// Whether a creation is left to its first draw instead of being made for
+/// its blob at the start: a graphics pipeline no earlier run drew, on a run
+/// whose cache has a list of what the runs before drew. The title creates
+/// 88,709 pipelines at its load and a session draws with a few thousand of
+/// them (3,328 in one cache's runs), so making the rest for their blobs
+/// only spends the hold at the menu (one cold rebuild: 1 h 49 min, 75,252
+/// created without a blob).
+///
+/// Not left to a draw: a compute pipeline (kept from its making, its
+/// dispatches lose what later passes read), a quad mask variant the list
+/// names (made with its base and kept, `keeps_quad_variant`), one of the
+/// world's load (kept, `LARP_KEEP_WORLD_LOAD`), any with a kept-resident
+/// run (`keep_graphics_pipelines`), every listed one of a preload run
+/// ([`preload_run`]), and, with no list of drawn pipelines yet, every one
+/// (the first run of a cache, as before).
+fn deferred_to_first_draw(
+    computes: bool,
+    quad_variant: bool,
+    world_load: bool,
+    keep_them_resident: bool,
+    preload: bool,
+    drawn: Option<&HashSet<String>>,
+    key: &str,
+) -> bool {
+    !computes
+        && !quad_variant
+        && !world_load
+        && !keep_them_resident
+        && !preload
+        && drawn.is_some_and(|drawn| !drawn.contains(key))
 }
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
@@ -1455,14 +1547,18 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut listed, mut queued, mut variants, mut deferred] = [0u64; 4];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            listed += 1;
+            match queue(&p) {
+                Queued::Queued => queued += 1,
+                Queued::Deferred => deferred += 1,
+                Queued::Left => {}
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1497,8 +1593,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = listed + without_shader,
             queued,
+            deferred_at_first_draw = deferred,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2617,6 +2714,28 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
+    }
+
+    #[test]
+    fn graphics_pipelines_no_run_drew_are_left_to_their_first_draw() {
+        let drawn_keys: HashSet<String> = ["drawn".to_owned()].into_iter().collect();
+        let drawn = Some(&drawn_keys);
+        // One a draw asked for in an earlier run is made at the start.
+        assert!(!deferred_to_first_draw(false, false, false, false, false, drawn, "drawn"));
+        // One no run drew is left to its first draw.
+        assert!(deferred_to_first_draw(false, false, false, false, false, drawn, "never"));
+        // Compute pipelines are kept from their making; quad mask variants
+        // the list names are made with their base.
+        assert!(!deferred_to_first_draw(true, false, false, false, false, drawn, "never"));
+        assert!(!deferred_to_first_draw(false, true, false, false, false, drawn, "never"));
+        // The world's load, a kept-resident run, and a preload run that
+        // fills the cache make every listed one.
+        assert!(!deferred_to_first_draw(false, false, true, false, false, drawn, "never"));
+        assert!(!deferred_to_first_draw(false, false, false, true, false, drawn, "never"));
+        assert!(!deferred_to_first_draw(false, false, false, false, true, drawn, "never"));
+        // No list of drawn pipelines yet: the first run of a cache makes
+        // them all, as before.
+        assert!(!deferred_to_first_draw(false, false, false, false, false, None, "never"));
     }
 
     #[test]
