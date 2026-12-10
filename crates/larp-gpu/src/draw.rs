@@ -2782,6 +2782,10 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // DLSS Ray Reconstruction's G-buffer (`crate::gbuffer`): the colour
+        // formats with depth's (0: none) and the title's targets by slot.
+        let watch_gbuffer = crate::gbuffer::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         #[cfg(feature = "diagnostics")]
         let sample_rtvs = crate::cardzones::times();
         #[cfg(feature = "diagnostics")]
@@ -2812,6 +2816,17 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             let desc = record.desc();
+            if watch_gbuffer && rtvs.len() < 8 {
+                gbuffer.0[rtvs.len()] = desc
+                    .map(|d| d.Format)
+                    .filter(|f| f.0 != 0)
+                    .unwrap_or_else(|| {
+                        // SAFETY: a live texture.
+                        unsafe { texture.GetDesc() }.Format
+                    })
+                    .0 as u32;
+                gbuffer.1[rtvs.len()] = record.resource as usize;
+            }
             #[cfg(feature = "diagnostics")]
             if sample_rtvs {
                 // Targets can be set before the PSO. Cache just the CPU
@@ -2830,6 +2845,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
