@@ -2200,6 +2200,21 @@ mod gpu {
                 // scc -> s6 = scc ? 1 : 0, then out
                 "s_bitcmp1_b32" => vec![0xBF0D_0100, 0x8506_8081, 0x7E00_0206],
                 "v_cmp_class_f16" => cmp(0x7D1E_0501),
+                "s_max_i32" => vec![0x8406_0100, 0x7E00_0206],
+                "s_andn2_b32" => vec![0x8A06_0100, 0x7E00_0206],
+                "s_abs_i32" => vec![0xBE86_3400, 0x7E00_0206],
+                // s_bitset1: s6 = a, set bit s1, out
+                "s_bitset1_b32" => vec![0xBE86_0300, 0xBE86_1D01, 0x7E00_0206],
+                "s_lshl1_add_u32" => vec![0x9706_0100, 0x7E00_0206],
+                "v_min_i32" => vec![0x2200_0501],
+                "v_max_i32" => vec![0x2400_0501],
+                "v_mad_u32_u24" => vec![0xD543_0000, 0x040E_0501],
+                "v_cvt_f32_ubyte0" => vec![0x7E00_2301],
+                "v_cvt_f32_ubyte1" => vec![0x7E00_2501],
+                "v_cvt_f32_ubyte2" => vec![0x7E00_2701],
+                "v_cmp_ge_i32" => cmp(0x7D0C_0501),
+                "v_cmp_ge_u32" => cmp(0x7D8C_0501),
+                "v_cmp_lg_f32" => cmp(0x7C0A_0501),
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
@@ -2284,6 +2299,7 @@ mod gpu {
                 "s_nor_b64" => (vec![0x8D86_0200], true),
                 // scc = s0 < s2 (unsigned), then select of s[0:1] / s[2:3]
                 "s_cselect_b64" => (vec![0xBF0A_0200, 0x8586_0200], true),
+                "s_not_b64" => (vec![0xBE86_0800], true),
                 "s_lshl_b64" => (vec![0x8F86_0200], true),
                 "s_bfm_b64" => (vec![0x9286_0302], true),
                 "s_bcnt1_i32_b64" => (vec![0xBE86_1000], false),
