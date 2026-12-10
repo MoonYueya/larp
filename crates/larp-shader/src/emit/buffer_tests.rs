@@ -1876,6 +1876,89 @@ mod gpu {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// 64-bit scalar batch: `rj_arith` against the translated program, low
+    /// and high halves compared separately. BCNT1/FF1 B64 produce a 32-bit
+    /// count, so only their low half is compared. `S_BFM_B64` (41 in the
+    /// corpus) is absent: larp's lower refuses it.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn alu64_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_ALU64_CASES").expect("ISADIFF_ALU64_CASES");
+        let expected_path = std::env::var("ISADIFF_ALU64_EXPECTED").expect("ISADIFF_ALU64_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<(String, u32, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 7 || f[0].starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])),
+                (hx(f[5]), hx(f[6])),
+            );
+        }
+        let mut by_op: std::collections::BTreeMap<String, Vec<[u32; 4]>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 || f[0].starts_with('#') {
+                continue;
+            }
+            by_op
+                .entry(f[0].to_string())
+                .or_default()
+                .push([hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])]);
+        }
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut bad = Vec::new();
+        for (op, cases) in &by_op {
+            let (words, two_halves) = match op.as_str() {
+                "s_and_b64" => (vec![0x8786_0200u32], true),
+                "s_or_b64" => (vec![0x8886_0200], true),
+                "s_andn2_b64" => (vec![0x8A86_0200], true),
+                "s_orn2_b64" => (vec![0x8B86_0200], true),
+                "s_lshl_b64" => (vec![0x8F86_0200], true),
+                "s_bcnt1_i32_b64" => (vec![0xBE86_1000], false),
+                "s_ff1_i32_b64" => (vec![0xBE86_1400], false),
+                other => panic!("unknown 64-bit op {other}"),
+            };
+            let mut lo_words = words.clone();
+            lo_words.push(0x7E00_0206); // v_mov_b32 v0, s6
+            let lo = build_valu_cs(&lo_words);
+            let got_lo = run(&host, &lo, cases, None).expect("run lo");
+            let got_hi = if two_halves {
+                let mut hi_words = words.clone();
+                hi_words.push(0x7E00_0207); // v_mov_b32 v0, s7
+                Some(run(&host, &build_valu_cs(&hi_words), cases, None).expect("run hi"))
+            } else {
+                None
+            };
+            for (i, &[a, b, c, d]) in cases.iter().enumerate() {
+                let want = expected
+                    .get(&(op.clone(), a, b, c, d))
+                    .unwrap_or_else(|| panic!("no oracle result for {op} {a:08x} {b:08x} {c:08x} {d:08x}"));
+                total += 1;
+                if got_lo[i] == want.0 && got_hi.as_ref().is_none_or(|h| h[i] == want.1) {
+                    matched += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!(
+                        "{op} A={a:08x} B={b:08x} C={c:08x} D={d:08x}: gpu={:08x}/{:08x} want={:08x}/{:08x}",
+                        got_lo[i],
+                        got_hi.as_ref().map_or(0, |h| h[i]),
+                        want.0,
+                        want.1
+                    ));
+                }
+            }
+        }
+        eprintln!("ALU64 batch: {matched} matched, {} bad, {total} total", bad.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// Scheduling hints must not change a program's arithmetic result. Each
     /// hint is inserted before `s_add_u32 s6, s0, s1` and the same cases are
     /// compared with the hint-free program. This checks larp's `DROPPED`
