@@ -2281,6 +2281,55 @@ mod gpu {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// `v_lshrrev_b64` (VOP3, 64-bit): the value's halves from two root
+    /// constants, the shift from the third; both result halves compared.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_lshrrev_b64_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_V64_CASES").expect("ISADIFF_V64_CASES");
+        let expected_path = std::env::var("ISADIFF_V64_EXPECTED").expect("ISADIFF_V64_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut cases: Vec<[u32; 4]> = Vec::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 || f[0].starts_with('#') {
+                continue;
+            }
+            cases.push([hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])]);
+        }
+        let mut expected: std::collections::HashMap<(String, u32, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 7 || f[0].starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3]), hx(f[4])),
+                (hx(f[5]), hx(f[6])),
+            );
+        }
+        let instruction = [0xD700_0000u32, 0x0002_0303]; // v_lshrrev_b64 v[0:1], v3, v[1:2]
+        let lo = build_valu_cs(&instruction);
+        let hi = build_valu_cs(&[instruction[0], instruction[1], 0x7E00_0301]);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let got_lo = run(&host, &lo, &cases, None).expect("run lo");
+        let got_hi = run(&host, &hi, &cases, None).expect("run hi");
+        let mut bad = Vec::new();
+        for (i, &[a, b, c, d]) in cases.iter().enumerate() {
+            let want = expected[&("v_lshrrev_b64".to_string(), a, b, c, d)];
+            if got_lo[i] != want.0 || got_hi[i] != want.1 {
+                bad.push(format!(
+                    "A={a:08x} B={b:08x} C={c:08x}: gpu={:08x}/{:08x} want={:08x}/{:08x}",
+                    got_lo[i], got_hi[i], want.0, want.1
+                ));
+            }
+        }
+        eprintln!("v_lshrrev_b64: {} cases", cases.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// Mixed FP16/FP32 FMA batch: VOP3P `op_sel` picks the half and
     /// `op_sel_hi` says the source is f16; the host GPU's result is compared
     /// with rj_arith's model. A replaced half that is NaN is compared by
