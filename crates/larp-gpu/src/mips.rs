@@ -1870,7 +1870,23 @@ impl Store {
     /// object may go with this call, which is the kernel's to release).
     fn drop_oldest_inner(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_kept_inner(name, frame)
+    }
+
+    /// A named kept texture leaves the store, timed as [`Store::drop_oldest`]
+    /// is: the room a placement asks for ([`Store::make_room`]).
+    fn drop_kept(&mut self, name: Name, frame: u64) -> Option<u64> {
+        let began = std::time::Instant::now();
+        let dropped = self.drop_kept_inner(name, frame);
+        DROP_TIME.add(began.elapsed().as_nanos() as u64);
+        dropped
+    }
+
+    /// [`Store::drop_oldest`]'s work for a kept `name`: it leaves the store,
+    /// counted, its bytes.
+    fn drop_kept_inner(&mut self, name: Name, frame: u64) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        self.kept.remove(&s.since);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1880,6 +1896,36 @@ impl Store {
         SLOW_DROPPED.fetch_add(1, Relaxed);
         SLOW_DROPPED_BYTES.fetch_add(s.bytes, Relaxed);
         Some(s.bytes)
+    }
+
+    /// Makes room for a placement of `wanted` bytes that would otherwise
+    /// make a block (`crate::texheap::texture`): the kept textures, least
+    /// recently kept first, go until `free` plus what they give covers
+    /// `wanted`, or [`MAKE_ROOM_TIME`] passes, or nothing is kept. A texture
+    /// dropped here is dead cache (`Stored::users` is 0): asked for again, it
+    /// is uploaded again; no level the title holds is touched.
+    fn make_room(&mut self, free: u64, wanted: u64) {
+        // A block this placement's room cannot cover is made anyway: drop
+        // nothing for it (a block is 16 MiB, and holds the placements after).
+        if !room_possible(free, self.kept_bytes, wanted) {
+            return;
+        }
+        let order = room_order(
+            self.kept
+                .values()
+                .copied()
+                .map(|name| (name, self.by_name.get(&name).map_or(0, |s| s.bytes))),
+            free,
+            wanted,
+        );
+        let frame = crate::frame::current();
+        let began = std::time::Instant::now();
+        for name in order {
+            if began.elapsed() >= MAKE_ROOM_TIME {
+                break;
+            }
+            self.drop_kept(name, frame);
+        }
     }
 }
 
@@ -1944,6 +1990,90 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod make_room_tests {
+    use super::{Name, room_order, room_possible};
+
+    fn name(n: u32) -> Name {
+        Name { path: n, index: 0, first: 0 }
+    }
+
+    #[test]
+    fn room_is_made_least_recently_kept_first_and_stops_when_covered() {
+        let kept = vec![(name(1), 4), (name(2), 4), (name(3), 8)];
+        assert_eq!(room_order(kept.into_iter(), 0, 6), vec![name(1), name(2)]);
+    }
+
+    #[test]
+    fn room_is_not_made_when_the_free_space_already_covers_the_placement() {
+        let kept = vec![(name(1), 16)];
+        assert!(room_order(kept.into_iter(), 16, 16).is_empty());
+    }
+
+    #[test]
+    fn room_drops_no_more_than_what_the_placement_needs() {
+        let kept = vec![(name(1), 16), (name(2), 16)];
+        assert_eq!(room_order(kept.into_iter(), 0, 16), vec![name(1)]);
+    }
+
+    #[test]
+    fn an_empty_store_makes_no_room() {
+        assert!(room_order(std::iter::empty(), 0, 16).is_empty());
+    }
+
+    #[test]
+    fn a_block_the_kept_textures_cannot_cover_is_not_worth_dropping_them_for() {
+        assert!(!room_possible(0, 0, 16));
+        assert!(!room_possible(0, 15, 16));
+        assert!(room_possible(4, 12, 16));
+        // Never overflows.
+        assert!(room_possible(u64::MAX, u64::MAX, u64::MAX));
+    }
+}
+
+/// How long a placement may spend making room for itself ([`make_room`]):
+/// one drop can itself take long (a host texture is the kernel's to release;
+/// 1.29 s seen), so the loop is bounded by this as well as by what the
+/// placement needs.
+const MAKE_ROOM_TIME: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Whether dropping the kept textures can cover a placement's want: `free`
+/// plus all they hold.
+fn room_possible(free: u64, kept: u64, wanted: u64) -> bool {
+    free.saturating_add(kept) >= wanted
+}
+
+/// The kept textures [`Store::make_room`] drops, in order, for a placement
+/// that wants `wanted` bytes with `free` free: least recently kept first,
+/// until the free space covers it. `kept` is in kept order, each with its
+/// bytes.
+fn room_order(kept: impl Iterator<Item = (Name, u64)>, free: u64, wanted: u64) -> Vec<Name> {
+    let mut free = free;
+    let mut drops = Vec::new();
+    for (name, bytes) in kept {
+        if free >= wanted {
+            break;
+        }
+        free = free.saturating_add(bytes);
+        drops.push(name);
+    }
+    drops
+}
+
+/// Makes room for a placement of `wanted` bytes that would otherwise make a
+/// block (`crate::texheap::texture`): kept textures go, least recently kept
+/// first, until the allocator's free space (`free` at the ask) covers
+/// `wanted` or [`MAKE_ROOM_TIME`] passes. A kept texture is dead cache:
+/// dropped, it is uploaded again when asked for; no level the title holds is
+/// touched. A drop may not reach the card until the submissions running at
+/// it have finished (`crate::host::retire`), so the room may serve the next
+/// placement rather than this one. Nothing is dropped while the card is not
+/// asked to place anything: the store's own `trim` keeps its budget policy.
+pub(crate) fn make_room(free: u64, wanted: u64) {
+    with_mips(|m| m.store.make_room(free, wanted));
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {

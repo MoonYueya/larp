@@ -629,6 +629,20 @@ pub(crate) fn texture(
     // outside the instrumented calls (or a thread the system suspended between them).
     let entered = std::time::Instant::now();
     let allocator = allocator(host)?;
+    // A placement that would make a block: the kept textures go first
+    // (`crate::mips::make_room`), so the block is not made. Both answers of
+    // `may_grow` can make one (the shim retries a "never allocate" ask with a
+    // block allowed, `how` 1|8), so neither is skipped here. The allocator's
+    // free space is its own O(1) count (`bytes`; `pool_free` would walk a
+    // pool's blocks); a texture larger than a block gets an own heap either
+    // way and makes no room.
+    if let Some(free) = crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken))
+        && free < BLOCK
+        && let Some(wanted) = placement_bytes(host, desc)
+        && free < wanted
+    {
+        crate::mips::make_room(free, wanted);
+    }
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let mut parts = [0u64; 5];
@@ -762,6 +776,24 @@ fn pool_free(_host: &crate::host::Host, pool: u32) -> Option<u64> {
     // SAFETY: the allocator is live for the run; the out pointer is ours.
     unsafe { larp_d3d12ma_pool_free(allocator.0, pool, &mut free) };
     Some(free)
+}
+
+/// The allocation size a placement described by `desc` asks of the
+/// allocator (the shim's own `GetResourceAllocationInfo`), read before the
+/// placement so that `crate::mips::make_room` knows how much room to make.
+/// `None` for a texture larger than a block (it gets an own heap either way)
+/// or a description the device gives no size for. The size is the default
+/// alignment's: the shim's 4 KiB path for a small texture asks for less, so
+/// this is an upper bound of the room needed.
+fn placement_bytes(host: &crate::host::Host, desc: *const D3D12_RESOURCE_DESC) -> Option<u64> {
+    // SAFETY: the caller passes a whole description, as the shim reads it.
+    let desc = unsafe { *desc };
+    // SAFETY: a plain query on a live device.
+    let whole = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    if whole.SizeInBytes == 0 || whole.SizeInBytes == u64::MAX || whole.SizeInBytes > BLOCK {
+        return None;
+    }
+    Some(whole.SizeInBytes)
 }
 
 /// A host texture of `desc` in `state` placed in a compaction pool's heap
