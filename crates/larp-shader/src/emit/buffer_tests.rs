@@ -2945,6 +2945,15 @@ mod gpu {
                 "v_cmpx_lt_u32" => 0x0D1,
                 "v_cmpx_eq_i32" => 0x092,
                 "v_cmpx_ne_i32" => 0x095,
+                "v_cmpx_eq_f32" => 0x012,
+                "v_cmpx_neq_f32" => 0x01D,
+                "v_cmpx_gt_f32" => 0x014,
+                "v_cmpx_ge_f32" => 0x016,
+                "v_cmpx_nge_f32" => 0x019,
+                "v_cmpx_ge_i32" => 0x096,
+                "v_cmpx_gt_i32" => 0x094,
+                "v_cmpx_lt_i32" => 0x091,
+                "v_cmpx_ge_u32" => 0x0D6,
                 other => panic!("unknown cmpx op {other}"),
             };
             let mut body = vec![
