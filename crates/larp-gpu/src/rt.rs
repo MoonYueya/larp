@@ -614,12 +614,13 @@ const C_COPIES: usize = 3;
 const C_UPDATE_WITHOUT: usize = 4;
 const C_TOPS: usize = 5;
 
-/// The instance tables the title built top levels from since the last line: the buffer's
-/// address, once per build, so a frame's repeats of one table can be counted.
-static TOPS_SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// The top-level builds the title asked for since the last line: the instance table's
+/// address and the destination structure's, once per build, so a frame's repeats of one
+/// structure (redundant) can be told from one table feeding several (several views).
+static TOPS_SEEN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// A capture's line, in every build: how many top-level builds a frame, how many distinct
-/// instance tables, and how often the most repeated one was built.
+/// (table, structure) pairs, and how often one structure was built again.
 pub(crate) fn tops_line(frames: f64) {
     let mut seen = std::mem::take(&mut *TOPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()));
     if seen.is_empty() {
@@ -627,18 +628,22 @@ pub(crate) fn tops_line(frames: f64) {
     }
     let total = seen.len();
     seen.sort_unstable();
-    let (unique, most) = repeats(&seen);
+    let (pairs, most_pair) = repeats(&seen);
+    let mut dests: Vec<u64> = seen.iter().map(|&(_, dest)| dest).collect();
+    dests.sort_unstable();
+    let (structures, most_structure) = repeats(&dests);
     tracing::info!(
-        "tlas duplicates per frame over {frames:.0} frames: {:.2} top-level builds, {:.2} distinct instance tables, the most repeated {most} times",
+        "tlas duplicates per frame over {frames:.0} frames: {:.2} top-level builds, {:.2} distinct (table, structure) pairs (one repeated {most_pair} times), {:.2} distinct structures (one built {most_structure} times)",
         total as f64 / frames.max(1.0),
-        unique as f64 / frames.max(1.0),
+        pairs as f64 / frames.max(1.0),
+        structures as f64 / frames.max(1.0),
     );
 }
 
 /// How many distinct values a sorted run holds, and how often its longest repeat occurs.
-fn repeats(sorted: &[u64]) -> (usize, usize) {
+fn repeats<T: PartialEq + Copy>(sorted: &[T]) -> (usize, usize) {
     let (mut unique, mut most, mut run) = (0usize, 1usize, 0usize);
-    let mut before = None;
+    let mut before: Option<T> = None;
     for &value in sorted {
         if before == Some(value) {
             run += 1;
@@ -3480,7 +3485,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if job.top && !rehydrate {
                 // SAFETY: a top-level build's inputs hold the instance descs union arm.
                 let instances = unsafe { inputs.Anonymous.InstanceDescs };
-                TOPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(instances);
+                TOPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((instances, gpu));
             }
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -5387,6 +5392,21 @@ mod tlas_repeat_tests {
 
     #[test]
     fn nothing_built_is_no_distinct() {
-        assert_eq!(repeats(&[]), (0, 1));
+        assert_eq!(repeats::<u64>(&[]), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod tlas_pair_tests {
+    use super::repeats;
+
+    #[test]
+    fn one_structure_from_one_table_twice_is_one_pair() {
+        assert_eq!(repeats(&[(5u64, 9u64), (5, 9)]), (1, 2));
+    }
+
+    #[test]
+    fn one_table_feeding_two_structures_is_two_pairs() {
+        assert_eq!(repeats(&[(5u64, 9u64), (5, 10)]), (2, 1));
     }
 }
