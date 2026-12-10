@@ -7973,6 +7973,28 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
+                "s_bfm_b64" => {
+                    // ((1 << (a & 63)) - 1) << (b & 63), in 64 bits.
+                    let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let k63 = self.s.m.i32(63);
+                    let ka = self.s.m.bin(c, Bin::And, a, k63);
+                    let kb = self.s.m.bin(c, Bin::And, b, k63);
+                    let one = self.s.m.int_const(i64t, 1);
+                    let ka = self.s.m.cast(c, Cast::ZExt, ka, i64t);
+                    let mask = self.s.m.bin(c, Bin::Shl, one, ka);
+                    let mask = self.s.m.bin(c, Bin::Sub, mask, one);
+                    let kb = self.s.m.cast(c, Cast::ZExt, kb, i64t);
+                    let r = self.s.m.bin(c, Bin::Shl, mask, kb);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    Ok(())
+                }
                 "s_mov_b64" => {
                     // Each half by itself: two numbers that travel as a pair (two scalars
                     // parked in neighbouring VGPR lanes, say) need not both have a value.
@@ -8187,6 +8209,27 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, one, a);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hl_b32_b16"
+            | "s_pack_hh_b32_b16" => {
+                // The named half of src0 into the low half, of src1 into the
+                // high half: `s_pack_<a><b>_b32_b16`.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let low = self.s.m.i32(0xFFFF);
+                let mut half = |x: V, high: bool| {
+                    if high {
+                        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+                        self.s.m.bin(c, Bin::And, t, low)
+                    } else {
+                        self.s.m.bin(c, Bin::And, x, low)
+                    }
+                };
+                let bytes = name.as_bytes();
+                let a = half(a, bytes[7] == b'h');
+                let b = half(b, bytes[8] == b'h');
+                let b = self.s.m.bin(c, Bin::Shl, b, k16);
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             _ => return Err(name),
         };
