@@ -342,3 +342,77 @@ fn emit_interp_p1p2_attr1_dxil() {
     std::fs::write(format!("{outdir}/1.dxil"), &l.dxil).expect("write dxil");
     println!("INTERP P1P2 attr1 OK bytes={}", l.dxil.len());
 }
+
+/// 16-bit perspective-centre interpolation: a P1LL/P2_F16 pair per channel
+/// of a half TEXCOORD0 (four 16-bit channels packed two per dword).
+#[test]
+fn emit_interp_p1ll_p2_f16_dxil() {
+    let outdir = std::env::var("ISADIFF_INTERP_OUT").unwrap_or_else(|_| {
+        std::env::temp_dir().join("larp-interp-f16").to_string_lossy().into_owned()
+    });
+    std::fs::create_dir_all(&outdir).expect("create outdir");
+    let mut code: Vec<u32> = Vec::new();
+    for k in 0..4u32 {
+        // v_interp_p1ll_f16 v(2+k), v0, attr0.chan k
+        code.push(0xD742_0000 | (2 + k));
+        code.push(k << 6 | 0x100 << 9);
+        // v_interp_p2_f16 v(2+k), v1, attr0.chan k, old dst v(2+k)
+        code.push(0xD75A_0000 | (2 + k));
+        code.push(k << 6 | 0x101 << 9 | (0x100 + 2 + k) << 18);
+    }
+    code.extend([0xF800_181F, 0x0504_0302, 0xBF81_0000]); // EXP mrt1, v2..v5; ENDPGM
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 6,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Ps {
+            inputs: vec![crate::native::PsInput {
+                usage: crate::native::Usage::Other(5),
+                row: 1,
+                mask: 0xF,
+                attr: 0,
+                flat: false,
+                fp16: true,
+                pack2: true,
+                row2: 0,
+            }],
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: bytes,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let input = SigElement {
+        name: "TEXCOORD".to_string(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: 2,
+        row: Some(1),
+        col: 0,
+        cols: 8,
+        usage: 0xF,
+        half: true,
+    };
+    let l = super::lower::lower(&super::lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![input],
+        outputs: vec![target1()],
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    std::fs::write(format!("{outdir}/1.dxil"), &l.dxil).expect("write dxil");
+    println!("INTERP P1LL/P2_F16 OK bytes={}", l.dxil.len());
+}
