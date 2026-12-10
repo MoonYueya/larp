@@ -1948,10 +1948,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The title's specular hit distance, where the quality switch asks
         // for it: unpacked on this list before the evaluation, handed over
         // below. Off: untouched.
-        let hit = if feature.rr && crate::hitdist::wanted() {
-            crate::hitdist::unpack(list, title_vectors as usize, title_depth as usize, render)
-        } else {
-            None
+        let hit = match (&guides, &rr_inputs) {
+            (Some(outputs), Some((_, camera))) if feature.rr && crate::hitdist::wanted() => {
+                crate::hitdist::unpack(
+                    list,
+                    title_vectors as usize,
+                    title_depth as usize,
+                    render,
+                    *camera,
+                    planes,
+                    depth_inverted,
+                    &outputs.normal_roughness,
+                )
+            }
+            _ => None,
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };

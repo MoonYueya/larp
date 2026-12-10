@@ -4,14 +4,19 @@
 //! resolve reads (`Srv s1+16` of `CS_TemporalResolve2_Opaque_FrameStatistics`,
 //! `71883e40620a567a`). That target is aliased later in the frame, so
 //! [`capture`] copies the quadrant into a ring of ours while the resolve's
-//! list is open. [`unpack`] then writes the guide ray reconstruction takes:
-//! full resolution `R16_FLOAT` from `abs(value)` clamped to 0.12..64 m (a
-//! value that is not finite or is at most 1 mm is 0). The first capture and
-//! the first guide are probed: a 16x16 corner is read back and logged with
-//! the descriptor's shape, min/max/mean, negative and non-finite counts and
-//! samples, so the binding can be checked against what the title holds. A
-//! frame without a capture is ray reconstruction without the guide, said
-//! once.
+//! list is open, and [`unpack`] then writes the guide ray reconstruction
+//! takes. That fill is the
+//! reference's plane/depth-aware 5x5 harmonic mean: `abs(value)`, values at
+//! most 1 mm and non-finite ones rejected, neighbours weighted 3 at the
+//! center and `1/(1+0.5(dx^2+dy^2))` around it, reduced by the decal plane
+//! offset (the title's depth) and the decoded world normal's similarity,
+//! clamped to 0.12..64 m, gated by roughness, and 64 m where no neighbour
+//! holds a distance. With the depth unreadable it keeps the distance weights
+//! and says so once. The first capture and the first guide are probed: a
+//! 16x16 corner is read back and logged with the descriptor's shape,
+//! min/max/mean, negative and non-finite counts and samples, so the binding
+//! can be checked against what the title holds. A frame without a capture is
+//! ray reconstruction without the guide, said once.
 //!
 //! The switch is read once. Nothing here runs, logs or allocates when it is
 //! not set.
@@ -30,8 +35,9 @@ const SLOTS: usize = 4;
 /// Descriptor heaps in turn: one per unpack, none rewritten while a frame in
 /// flight may still read it.
 const HEAPS: usize = 16;
-/// A heap's views: the snapshot, the guide, and the counter.
-const VIEWS: u32 = 3;
+/// A heap's views: the snapshot, the depth, the normals, the guide, and the
+/// counter.
+const VIEWS: u32 = 5;
 /// Threads a side of an unpack group.
 const GROUP: u32 = 8;
 /// The probe's square and its rows' pitch in the readback buffer.
@@ -46,38 +52,112 @@ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=1), UAV(u0, numDescriptors=2))";
+const ROOT: &str = "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=2))";
 
 const SOURCE: &str = r#"
-cbuffer Constants : register(b0)
+cbuffer Fill : register(b0)
 {
-    uint width;
-    uint height;
-    uint source_width;
-    uint source_height;
+    float4 CamRight;
+    float4 CamUp;
+    float4 CamBack;
+    float InvSx, InvSy, NearP, FarP;
+    uint DepthValid, DepthInverted, Width, Height;
+    uint SourceWidth, SourceHeight, Pad0, Pad1;
 };
 Texture2D<float4> hit_in : register(t0);
+Texture2D<float> depth_in : register(t1);
+Texture2D<float4> normal_in : register(t2);
 RWTexture2D<float> hit_out : register(u0);
-// [0] values that are not finite, [1] finite negative ones.
+// [0] centers not finite, [1] finite negative centers, [2] sum of filled
+// guides x 16, [3] filled pixels, [4] pixels that end at 64 m.
 RWStructuredBuffer<uint> counts : register(u1);
 
 [RootSignature(LARP_RR_HIT_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_hit(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= width || id.y >= height)
+    if (id.x >= Width || id.y >= Height)
         return;
-    // The guide is half resolution in the top-left quadrant: nearest.
-    uint2 s = min(id.xy >> 1, uint2(source_width - 1, source_height - 1));
-    float raw = hit_in.Load(int3(s, 0)).x;
-    bool finite = isfinite(raw);
-    float d = abs(raw);
-    if (!finite)
+    int2 p = int2(id.xy);
+    int2 half_max = int2(max(int(SourceWidth) - 1, 0), max(int(SourceHeight) - 1, 0));
+    int2 hc = clamp(p >> 1, int2(0, 0), half_max);
+
+    float4 nraw = normal_in.Load(int3(p, 0));
+    float nlen = length(nraw.xyz);
+    bool has_normal = nlen > 1e-4;
+    float3 n = has_normal ? nraw.xyz / nlen : float3(0.0, 0.0, 1.0);
+    float r_out = saturate(nraw.w);
+
+    float inv_w2 = 2.0 / float(Width);
+    float inv_h2 = 2.0 / float(Height);
+    float d_hw = depth_in.Load(int3(p, 0));
+    float rz = DepthInverted != 0 ? d_hw : 1.0 - d_hw;
+    bool valid_depth = DepthValid != 0 && rz > 1e-6 && isfinite(rz);
+    float ndc_x = (float(p.x) + 0.5) * inv_w2 - 1.0;
+    float ndc_y = 1.0 - (float(p.y) + 0.5) * inv_h2;
+    float3 ray = (ndc_x * InvSx) * CamRight.xyz + (ndc_y * InvSy) * CamUp.xyz - CamBack.xyz;
+    float z_lin = valid_depth ? (NearP * FarP) / (NearP + rz * (FarP - NearP)) : 0.0;
+    float3 pos_c = z_lin * ray;
+
+    float raw_c = hit_in.Load(int3(hc, 0)).x;
+    if (!isfinite(raw_c))
         InterlockedAdd(counts[0], 1u);
-    else if (raw < 0.0)
+    else if (raw_c < 0.0)
         InterlockedAdd(counts[1], 1u);
-    // Metres: 0 is no hit, 0.12..64 what the guide takes.
-    hit_out[id.xy] = (finite && d > 0.001) ? clamp(d, 0.12, 64.0) : 0.0;
+
+    // 5x5 plane-aware harmonic mean, as the reference pass.
+    float plane_eps = max(z_lin * 0.04, 0.08);
+    float inv_d_sum = 0.0;
+    float w_total = 0.0;
+    [unroll]
+    for (int dy = -2; dy <= 2; ++dy) {
+        [unroll]
+        for (int dx = -2; dx <= 2; ++dx) {
+            int2 q = clamp(hc + int2(dx, dy), int2(0, 0), half_max);
+            float raw = hit_in.Load(int3(q, 0)).x;
+            if (isfinite(raw)) {
+                float d = abs(raw);
+                if (d > 0.001) {
+                    float d_clamped = clamp(d, 0.12, 64.0);
+                    float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+                    if (valid_depth && has_normal && (dx != 0 || dy != 0)) {
+                        int2 fq = clamp(q * 2, int2(0, 0), int2(int(Width) - 1, int(Height) - 1));
+                        float dq = depth_in.Load(int3(fq, 0));
+                        float rzq = DepthInverted != 0 ? dq : 1.0 - dq;
+                        if (rzq > 1e-6 && isfinite(rzq)) {
+                            float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
+                            float qx = (float(fq.x) + 0.5) * inv_w2 - 1.0;
+                            float qy = 1.0 - (float(fq.y) + 0.5) * inv_h2;
+                            float3 pos_q = zq * ((qx * InvSx) * CamRight.xyz + (qy * InvSy) * CamUp.xyz - CamBack.xyz);
+                            float dp = abs(dot(n, pos_q - pos_c));
+                            float wz = saturate(1.0 - dp / plane_eps);
+                            float4 nq4 = normal_in.Load(int3(fq, 0));
+                            float nql = length(nq4.xyz);
+                            float3 nq = nql > 1e-4 ? nq4.xyz / nql : n;
+                            float wn = saturate((dot(n, nq) - 0.5) / 0.5);
+                            w *= 0.05 + 0.95 * wz * wn;
+                        } else {
+                            w *= 0.05;
+                        }
+                    }
+                    inv_d_sum += w / d_clamped;
+                    w_total += w;
+                }
+            }
+        }
+    }
+
+    float hit_d = 64.0;
+    if (w_total > 0.0 && inv_d_sum > 1e-6) {
+        float h = clamp(w_total / inv_d_sum, 0.12, 64.0);
+        float gloss = saturate((0.48 - r_out) / 0.12);
+        hit_d = lerp(64.0, h, gloss);
+        InterlockedAdd(counts[3], 1u);
+        InterlockedAdd(counts[2], (uint)round(hit_d * 16.0));
+    } else {
+        InterlockedAdd(counts[4], 1u);
+    }
+    hit_out[id.xy] = hit_d;
 }
 "#;
 
@@ -125,9 +205,11 @@ static UNPACKED: AtomicU64 = AtomicU64::new(0);
 static TRIES: AtomicU64 = AtomicU64::new(0);
 static NOT_FINITE: AtomicU64 = AtomicU64::new(0);
 static NEGATIVE: AtomicU64 = AtomicU64::new(0);
-/// Four u32: the shader counts values that are not finite in [0] and finite
-/// negative ones in [1]; clear and read back whole.
-const COUNTER_BYTES: u64 = 16;
+static FILLED: AtomicU64 = AtomicU64::new(0);
+static FALLBACK: AtomicU64 = AtomicU64::new(0);
+static SUM16: AtomicU64 = AtomicU64::new(0);
+/// Eight u32: five counts and room to clear whole.
+const COUNTER_BYTES: u64 = 32;
 
 fn snapshot_texture(
     device: &ID3D12Device,
@@ -552,7 +634,7 @@ fn begin_count(
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_UAV {
                 FirstElement: 0,
-                NumElements: 4,
+                NumElements: 8,
                 StructureByteStride: 4,
                 CounterOffsetInBytes: 0,
                 Flags: D3D12_BUFFER_UAV_FLAG_NONE,
@@ -573,13 +655,18 @@ fn begin_count(
         // SAFETY: a readback buffer written four unpacks ago.
         if unsafe { counting.readbacks[k].Map(0, None, Some(&mut data)) }.is_ok() {
             if !data.is_null() {
-                // SAFETY: sixteen bytes in a mapped readback buffer:
-                // [0] not finite, [1] finite negative.
+                // SAFETY: thirty-two bytes in a mapped readback buffer:
+                // not finite centers, negative centers, sum x16, filled,
+                // pixels at 64 m.
                 let counts = unsafe { data.cast::<u32>() };
-                let (not_finite, negative) =
-                    unsafe { (counts.read_unaligned(), counts.add(1).read_unaligned()) };
+                let read = |i: isize| unsafe { counts.offset(i).read_unaligned() };
+                let (not_finite, negative, sum16, filled, fallback) =
+                    unsafe { (read(0), read(1), read(2), read(3), read(4)) };
                 NOT_FINITE.fetch_add(u64::from(not_finite), Relaxed);
                 NEGATIVE.fetch_add(u64::from(negative), Relaxed);
+                SUM16.fetch_add(u64::from(sum16), Relaxed);
+                FILLED.fetch_add(u64::from(filled), Relaxed);
+                FALLBACK.fetch_add(u64::from(fallback), Relaxed);
             }
             // SAFETY: the mapping above.
             unsafe { counting.readbacks[k].Unmap(0, None) };
@@ -593,7 +680,6 @@ fn begin_count(
     }
     Some(k)
 }
-
 /// After the dispatch: copies this unpack's count for the one four unpacks on.
 fn end_count(list: &crate::host::HostList, k: usize) {
     let mut slot = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -850,14 +936,81 @@ pub(crate) fn note_table(entries: &str) {
     );
 }
 
+/// A format a shader can read a texture of `format` through: depth formats and
+/// typeless ones by their data (as `crate::mvfg`'s).
+fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => {
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        }
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        other => other,
+    }
+}
+
+/// The title's depth as this pass reads it: the host texture, a format of its
+/// data, and the barriers that take it to a shader's read and back.
+struct DepthRead {
+    texture: ID3D12Resource,
+    format: DXGI_FORMAT,
+    barriers: [crate::barriers::Texture; 2],
+}
+
+fn depth_read(list: &crate::host::HostList, depth: usize, size: [u32; 2]) -> Option<DepthRead> {
+    if depth == 0 {
+        return None;
+    }
+    let this = depth as crate::object::This;
+    let texture = crate::resource::host_resource(this)?;
+    let copy = crate::resource::host_copy(this)?;
+    let layout = list.layout_now(&copy)?;
+    // SAFETY: a live D3D12 texture.
+    let desc = unsafe { texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width < u64::from(size[0])
+        || desc.Height < size[1]
+    {
+        return None;
+    }
+    let barriers = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        layout,
+        crate::barriers::ACCESS_SHADER_RESOURCE,
+    );
+    list.keep(&copy.texture);
+    Some(DepthRead {
+        texture: texture.clone(),
+        format: read_format(desc.Format),
+        barriers,
+    })
+}
+
 /// Takes the capture matching the view ray reconstruction is about to use
 /// (the newest where the bindings could not be matched), unpacks it into a
 /// full-resolution `R16_FLOAT` guide on `list`, and returns that texture.
 pub(crate) fn unpack(
     list: &crate::host::HostList,
     vectors: usize,
-    depth: usize,
+    depth_this: usize,
     size: [u32; 2],
+    camera: [[[f32; 4]; 4]; 2],
+    planes: [f32; 2],
+    depth_inverted: bool,
+    normal_roughness: &ID3D12Resource,
 ) -> Option<ID3D12Resource> {
     if !wanted() || size[0] == 0 || size[1] == 0 {
         return None;
@@ -871,7 +1024,7 @@ pub(crate) fn unpack(
         let ring_len = ring.len();
         let exact = ring
             .iter()
-            .rposition(|e| e.vectors == Some(vectors) && e.depth == Some(depth));
+            .rposition(|e| e.vectors == Some(vectors) && e.depth == Some(depth_this));
         let at = match exact {
             Some(at) => at,
             None if !ring.is_empty() => {
@@ -920,6 +1073,36 @@ pub(crate) fn unpack(
         );
         return None;
     }
+    // The camera the upscaler's dispatch gave: the columns of the world from
+    // view matrix are right, up and back; the clip matrix carries the scale.
+    let from_world = camera[0];
+    let to_clip = camera[1];
+    let axis = |i: usize| {
+        let v = [from_world[0][i], from_world[1][i], from_world[2][i], 0.0];
+        v.map(|c| if c.is_finite() { c } else { 0.0 })
+    };
+    let (right, up, back) = (axis(0), axis(1), axis(2));
+    let inv = |v: f32| {
+        if v.is_finite() && v.abs() > 1e-12 {
+            1.0 / v
+        } else {
+            0.0
+        }
+    };
+    let (inv_sx, inv_sy) = (inv(to_clip[0][0]), inv(to_clip[1][1]));
+    let (near, far) = (planes[0].min(planes[1]), planes[0].max(planes[1]));
+    let planes_ok = near.is_finite() && far.is_finite() && near > 0.0 && far > near;
+    let camera_ok = inv_sx != 0.0 && inv_sy != 0.0 && planes_ok;
+    // The depth the plane test needs: without it the fill keeps the distance
+    // weights only (one warning), rather than ray reconstruction failing.
+    let depth = depth_read(list, depth_this, size);
+    if depth.is_none() {
+        once(
+            "unpack",
+            "the title's depth is not readable; the hit distance fill uses the distance weights only",
+        );
+    }
+    let depth_valid = depth.is_some() && camera_ok;
     let guide_probe = probe_take(
         &GUIDE_PROBE,
         device,
@@ -943,12 +1126,28 @@ pub(crate) fn unpack(
         }
         heaps.0[NEXT_HEAP.fetch_add(1, Relaxed) % HEAPS].clone()
     };
-    let words = [size[0], size[1], snap.size[0], snap.size[1]];
+    // A depth SRV over the snapshot where the title's depth could not be
+    // read: the shader's load of it is dead then (DepthValid is 0).
+    let (depth_texture, depth_format) = match &depth {
+        Some(read) => (&read.texture, read.format),
+        None => (&snap.resource, snap.format),
+    };
+    let mut words = [0u32; 24];
+    words[0..4].copy_from_slice(&right.map(f32::to_bits));
+    words[4..8].copy_from_slice(&up.map(f32::to_bits));
+    words[8..12].copy_from_slice(&back.map(f32::to_bits));
+    words[12..16].copy_from_slice(&[inv_sx, inv_sy, near, far].map(f32::to_bits));
+    words[16] = u32::from(depth_valid);
+    words[17] = u32::from(depth_inverted);
+    words[18] = size[0];
+    words[19] = size[1];
+    words[20] = snap.size[0];
+    words[21] = snap.size[1];
     let l = &list.list;
     // SAFETY: an open list; views of live textures in a heap no frame in
-    // flight reads (taken in turn); the snapshot and the guide are taken
-    // between the states the pass reads and writes them in; the snapshot is
-    // kept alive until the list has run.
+    // flight reads (taken in turn); the snapshot, the depth, the normals and
+    // the guide rest between the states the pass reads and writes them in;
+    // the snapshot and the depth are kept alive until the list has run.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             as usize;
@@ -957,8 +1156,8 @@ pub(crate) fn unpack(
         let cpu = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: cpu_start.ptr + i * step,
         };
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: snap.format,
+        let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -968,7 +1167,13 @@ pub(crate) fn unpack(
                 },
             },
         };
-        device.CreateShaderResourceView(Some(&snap.resource), Some(&srv), cpu(0));
+        device.CreateShaderResourceView(Some(&snap.resource), Some(&srv(snap.format)), cpu(0));
+        device.CreateShaderResourceView(Some(depth_texture), Some(&srv(depth_format)), cpu(1));
+        device.CreateShaderResourceView(
+            Some(normal_roughness),
+            Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT)),
+            cpu(2),
+        );
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R16_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -979,24 +1184,30 @@ pub(crate) fn unpack(
                 },
             },
         };
-        device.CreateUnorderedAccessView(Some(&out), None::<&ID3D12Resource>, Some(&uav), cpu(1));
+        device.CreateUnorderedAccessView(Some(&out), None::<&ID3D12Resource>, Some(&uav), cpu(3));
         l.ResourceBarrier(&[
             crate::host::transition(&snap.resource, D3D12_RESOURCE_STATE_COMMON, READ),
             crate::host::transition(&out, READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
+        if let Some(read) = &depth {
+            crate::barriers::record_textures(l, &read.barriers[..1]);
+        }
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 24, words.as_ptr().cast(), 0);
         let gpu = |i: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: gpu_start.ptr + (i as u64) * step as u64,
         };
         l.SetComputeRootDescriptorTable(1, gpu(0));
-        let counted = begin_count(list, device, gpu(2), cpu(2));
+        let counted = begin_count(list, device, gpu(4), cpu(4));
         crate::cardzones::own(list, CARD_UNPACK);
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         if let Some(k) = counted {
             end_count(list, k);
+        }
+        if let Some(read) = &depth {
+            crate::barriers::record_textures(l, &read.barriers[1..]);
         }
         if let Some(probe) = &guide_probe {
             // One read of the guide's corner, this first frame: copy source,
@@ -1045,14 +1256,25 @@ fn window(size: [u32; 2], slots: usize) {
     *last = Some(now);
     let captured = CAPTURED.swap(0, Relaxed);
     let unpacked = UNPACKED.swap(0, Relaxed);
-    let not_finite = NOT_FINITE.swap(0, Relaxed);
+    let non_finite = NOT_FINITE.swap(0, Relaxed);
     let negative = NEGATIVE.swap(0, Relaxed);
+    let fill = FILLED.swap(0, Relaxed);
+    let fallback = FALLBACK.swap(0, Relaxed);
+    let sum16 = SUM16.swap(0, Relaxed);
+    let mean_hit = if fill == 0 {
+        0.0
+    } else {
+        sum16 as f64 / fill as f64 / 16.0
+    };
     tracing::info!(
         half = format_args!("{}x{}", size[0], size[1]),
         slots,
         captured,
         unpacked,
-        not_finite,
+        fill,
+        fallback64 = fallback,
+        mean_hit = format_args!("{mean_hit:.3}"),
+        non_finite,
         negative,
         "DLSS Ray Reconstruction: SpecularHitDistance guide per window"
     );
@@ -1060,6 +1282,39 @@ fn window(size: [u32; 2], slots: usize) {
 
 /// What the unpack's dispatch goes under in the card's time.
 pub(crate) const CARD_UNPACK: &str = "layer: DLSS RR hit distance";
+
+/// The fill's arithmetic on its own, as the shader does it: a neighbour's
+/// weight, a raw value sanitised to a distance, and the harmonic mean.
+#[cfg(test)]
+mod fill {
+    /// 3 at the center, `1/(1+0.5(dx^2+dy^2))` around it.
+    pub(super) fn weight(dx: i32, dy: i32) -> f32 {
+        if dx == 0 && dy == 0 {
+            3.0
+        } else {
+            1.0 / (1.0 + 0.5 * (dx * dx + dy * dy) as f32)
+        }
+    }
+    /// `abs`, at most 1 mm and non-finite rejected, clamped to 0.12..64 m.
+    pub(super) fn distance(raw: f32) -> Option<f32> {
+        if !raw.is_finite() {
+            return None;
+        }
+        let d = raw.abs();
+        if d <= 0.001 {
+            return None;
+        }
+        Some(d.clamp(0.12, 64.0))
+    }
+    /// The harmonic mean, or `None` where nothing was gathered (64 m).
+    pub(super) fn mean(w_total: f32, inv_d_sum: f32) -> Option<f32> {
+        (w_total > 0.0 && inv_d_sum > 1e-6).then(|| (w_total / inv_d_sum).clamp(0.12, 64.0))
+    }
+    /// How much of the filled distance survives the roughness gate.
+    pub(super) fn gloss(roughness: f32) -> f32 {
+        ((0.48 - roughness) / 0.12).clamp(0.0, 1.0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1088,16 +1343,45 @@ mod tests {
     }
 
     #[test]
+    fn the_fills_weights_fallback_and_clamp_are_the_references() {
+        use super::fill;
+        assert_eq!(fill::weight(0, 0), 3.0);
+        assert!((fill::weight(1, 0) - 2.0 / 3.0).abs() < 1e-6);
+        assert!((fill::weight(2, 2) - 0.2).abs() < 1e-6);
+        assert_eq!(fill::distance(0.0), None);
+        assert_eq!(fill::distance(0.001), None);
+        assert_eq!(fill::distance(f32::NAN), None);
+        assert_eq!(fill::distance(f32::INFINITY), None);
+        assert_eq!(fill::distance(-2.0), Some(2.0));
+        assert_eq!(fill::distance(0.05), Some(0.12));
+        assert_eq!(fill::distance(100.0), Some(64.0));
+        assert_eq!(fill::mean(0.0, 0.0), None);
+        assert_eq!(fill::mean(1.0, 0.0), None);
+        assert_eq!(fill::mean(3.0, 3.0), Some(1.0));
+        assert!((fill::gloss(0.36) - 1.0).abs() < 1e-6);
+        assert_eq!(fill::gloss(0.48), 0.0);
+        assert_eq!(fill::gloss(0.9), 0.0);
+    }
+
+    #[test]
     fn the_shader_takes_the_absolute_distance_and_counts_what_it_cannot() {
         let s = source();
         assert!(s.contains("#define LARP_RR_HIT_ROOT"));
         assert!(s.contains("float d = abs(raw)"));
-        assert!(s.contains("if (!finite)"));
+        assert!(s.contains("if (!isfinite(raw_c))"));
         assert!(s.contains("InterlockedAdd(counts[0], 1u)"));
         assert!(s.contains("InterlockedAdd(counts[1], 1u)"));
-        assert!(s.contains("clamp(d, 0.12, 64.0)"));
-        assert!(s.contains("(finite && d > 0.001) ? clamp(d, 0.12, 64.0) : 0.0"));
-        assert!(s.contains("min(id.xy >> 1"));
+        assert!(s.contains("if (d > 0.001)"));
+        assert!(s.contains("float d_clamped = clamp(d, 0.12, 64.0);"));
+        assert!(s.contains("if (w_total > 0.0 && inv_d_sum > 1e-6)"));
+        assert!(s.contains("InterlockedAdd(counts[4], 1u)"));
+        assert!(s.contains("int2 hc = clamp(p >> 1"));
+        assert!(s.contains("for (int dy = -2; dy <= 2; ++dy)"));
+        assert!(s.contains("dot(n, pos_q - pos_c)"));
+        assert!(s.contains("lerp(64.0, h, gloss)"));
+        assert!(s.contains("RWTexture2D<float> hit_out : register(u0)"));
+        assert!(s.contains("Texture2D<float> depth_in : register(t1)"));
+        assert!(s.contains("Texture2D<float4> normal_in : register(t2)"));
         assert!(s.contains(&format!("[numthreads({GROUP}, {GROUP}, 1)]")));
     }
 
