@@ -2749,6 +2749,45 @@ mod gpu {
         eprintln!("branch batch: 4 programs x {} cases", cases.len());
     }
 
+    /// MUBUF stores of 1 to 4 dwords: the root constants are stored, then
+    /// each dword is read back with a plain load.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_store_variants_write_the_buffer() {
+        let cases: Vec<[u32; 4]> = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ]
+        .iter()
+        .map(|&a| [a, a ^ 0x5555_5555, a.wrapping_add(1), !a])
+        .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for (name, op, dwords) in [
+            ("buffer_store_dword", 0x1Cu8, 1u8),
+            ("buffer_store_dwordx2", 0x1D, 2),
+            ("buffer_store_dwordx4", 0x1E, 4),
+            ("buffer_store_dwordx3", 0x1F, 3),
+        ] {
+            // `v1`.. hold the case's dwords; each variant stores its count,
+            // then `buffer_load_dwordx4` at offset 0 reads all four back and
+            // the k-th of them is stored to the output.
+            for k in 0..dwords {
+                let mut words = vec![
+                    0x38u32 << 26 | (op as u32) << 18,
+                    0x80 << 24 | (8 >> 2) << 16 | 1 << 8,
+                ];
+                words.extend_from_slice(&mubuf(0x0E, 4, 0, 8, false, 0)); // load x4 -> v4..v7
+                words.push(vop1(0x001, 0, vgpr(4 + k))); // v_mov_b32 v0, v4+k
+                let shader = build_valu_cs(&words);
+                let got = run(&host, &shader, &cases, None).expect(name);
+                let want: Vec<u32> = cases.iter().map(|c| c[k as usize]).collect();
+                assert_eq!(got, want, "{name} dword {k}");
+            }
+        }
+        eprintln!("buffer_store variants: 4 opcodes x up to 4 dwords");
+    }
+
     /// `s_movk_i32` sign-extends its 16-bit immediate (which sits in the
     /// instruction word, so one program per immediate).
     #[cfg(feature = "difftest")]
