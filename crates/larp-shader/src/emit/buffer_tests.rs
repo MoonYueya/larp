@@ -178,6 +178,27 @@ mod gpu {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
     }
 
+    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], offset` (no soffset).
+    #[cfg(feature = "difftest")]
+    const fn s_load_dwordx4_off(dst: u8, base: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            offset & 0x1F_FFFF | 125 << 25,
+        ]
+    }
+
+    /// SMEM `s_buffer_load_dword s<dst>, s[base:base+3], s<soffset>`.
+    #[cfg(feature = "difftest")]
+    const fn s_buffer_load_dword(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
+    }
+
+    /// SMEM `s_buffer_load_dwordx4 s[dst:dst+3], s[base:base+3], s<soffset>`.
+    #[cfg(feature = "difftest")]
+    const fn s_buffer_load_dwordx4(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x0A << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
+    }
+
     /// A one-thread console compute program: 4 dwords of root constants in
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
@@ -330,6 +351,67 @@ mod gpu {
         shader
     }
 
+    /// [`build_cs`] with explicit layout, used resources and stage IO, for
+    /// programs that need a root descriptor (a 64-bit buffer VA).
+    #[cfg(feature = "difftest")]
+    fn build_cs_parts(
+        words: Vec<u32>,
+        vgprs: u16,
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        io: StageIo,
+    ) -> HostShader {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs,
+            layout,
+            used,
+            io,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        if let Some(p) = std::env::var_os("ISADIFF_DUMP_DXIL") {
+            std::fs::write(p, &shader.dxil).expect("write DXIL dump");
+        }
+        shader
+    }
+
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
     /// tbuffer load `op` in buffer format `format`.
     fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
@@ -463,6 +545,29 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_impl(host, shader, cases, typed, None)
+    }
+
+    /// [`run`] with a known data buffer bound as table entry 1 (host view
+    /// slot 1) and as every root SRV: `source`'s first dwords are the input.
+    #[cfg(feature = "difftest")]
+    fn run_with_source(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        source: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        run_impl(host, shader, cases, typed, Some(source))
+    }
+
+    fn run_impl(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        source: Option<&[u32]>,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -481,6 +586,19 @@ mod gpu {
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
             let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let src = match source {
+                None => None,
+                Some(words) => {
+                    let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    let mut q = std::ptr::null_mut();
+                    b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                    std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), words.len().min(64));
+                    b.Unmap(0, None);
+                    Some(b)
+                }
+            };
+            let src_va = src.as_ref().map_or(0, |b| b.GetGPUVirtualAddress());
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -508,8 +626,39 @@ mod gpu {
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
             for k in 1..16 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
+                // The source buffer is table entry 1: a raw SRV of the upload
+                // buffer the cases' words were written to.
+                if k == 1
+                    && let Some(src) = &src
+                {
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: 0,
+                                NumElements: 64,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    device.CreateShaderResourceView(src, Some(&srv), at);
+                    continue;
+                }
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
+            // The stage's view-slot list (`t<SLOT_TABLES>`): table entry 1
+            // (console dword 8) is the source view, heap slot 1.
+            let tables = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut q = std::ptr::null_mut();
+            tables.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(q.cast::<u8>(), 0, 1 << 16);
+            if src.is_some() {
+                q.cast::<u32>().add(1).write(1);
+            }
+            tables.Unmap(0, None);
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
@@ -570,10 +719,19 @@ mod gpu {
                 let param = 1 + k as u32;
                 match kind {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == super::super::SLOT_TABLES => {
+                        list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
+                    }
+                    1 if slot == super::super::SLOT_SHIFTS => {
+                        list.SetComputeRootShaderResourceView(param, zero_va)
+                    }
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
-                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    1 => list.SetComputeRootShaderResourceView(
+                        param,
+                        if src.is_some() { src_va } else { zero_va },
+                    ),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
@@ -588,6 +746,13 @@ mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Descriptor, _) => {
+                            if u.dword == 0 {
+                                (src_va & 0xFFFF_FFFF) as u32
+                            } else {
+                                (src_va >> 32) as u32
+                            }
+                        }
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
@@ -1493,5 +1658,367 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// Record 9215's arithmetic (`v_cmp_lt_f32 vcc, 0, v1; v_mov_b32 v0,
+    /// 0x1C04; v_cndmask_b32 v1, 0x2B87, v0, vcc`) in a one-thread console
+    /// compute program: the entry word is root constant s0 -> v1, and the
+    /// result is stored from v0. Expected words come from `isa_ref_run`'s
+    /// output for the synthetic COMPR=0 listing (`ISADIFF_9215_EXPECTED`),
+    /// both denormal models; the GPU must match one model on every case.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn record_9215_arithmetic_matches_isa_ref() {
+        let path = std::env::var("ISADIFF_9215_EXPECTED").expect("ISADIFF_9215_EXPECTED");
+        let text = std::fs::read_to_string(&path).expect("read expected");
+        let mut cases = Vec::new();
+        let mut preserve = Vec::new();
+        let mut ftz = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 {
+                continue;
+            }
+            let bits = u32::from_str_radix(f[0], 16).expect("bits");
+            let p = u32::from_str_radix(f[1], 16).expect("preserve");
+            let z = u32::from_str_radix(f[5], 16).expect("ftz");
+            cases.push([bits, 0, 0, 0]);
+            preserve.push(p);
+            ftz.push(z);
+        }
+        assert_eq!(cases.len(), 12, "expected 12 entry cases");
+        let body = [
+            0x7C02_0280u32,           // v_cmp_lt_f32 vcc, 0, v1
+            0x7E00_02FF, 0x0000_1C04, // v_mov_b32 v0, 0x00001C04
+            0x0202_00FF, 0x0000_2B87, // v_cndmask_b32 v1, 0x00002B87, v0, vcc
+            0x7E00_0301,              // v_mov_b32 v0, v1
+        ];
+        let shader = build_valu_cs(&body);
+        let host = device(false).expect("a D3D12 device");
+        let got = run(&host, &shader, &cases, None).expect("run");
+        assert_eq!(got.len(), cases.len());
+        let mut matched_preserve = 0;
+        let mut matched_ftz = 0;
+        for (i, &word) in got.iter().enumerate() {
+            if word == preserve[i] {
+                matched_preserve += 1;
+            }
+            if word == ftz[i] {
+                matched_ftz += 1;
+            }
+            assert!(
+                word == preserve[i] || word == ftz[i],
+                "case {} (entry {:#010x}): GPU {word:#010x}, preserve {:#010x}, ftz {:#010x}",
+                i,
+                cases[i][0],
+                preserve[i],
+                ftz[i],
+            );
+        }
+        eprintln!(
+            "record 9215 arithmetic: {}/{} preserve, {}/{} ftz",
+            matched_preserve,
+            cases.len(),
+            matched_ftz,
+            cases.len()
+        );
+        assert!(
+            matched_preserve == cases.len() || matched_ftz == cases.len(),
+            "denormal models disagree in both directions (preserve {matched_preserve}/{}, ftz {matched_ftz}/{})",
+            cases.len(),
+            cases.len()
+        );
+    }
+
+    /// First ALU batch: `rj_arith` (the independent CPU oracle) against the
+    /// translated DXIL on the host GPU, for the same cases. Each op is a
+    /// one-thread console compute program: v1 = A, v2 = B, v3 = C, the op
+    /// writes v0, and the existing store returns v0. Expected words come from
+    /// `rj_arith_run alu` (`ISADIFF_ALU_EXPECTED`), both denormal models.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn alu_batch_matches_rj_arith() {
+        let cases_path = std::env::var("ISADIFF_ALU_CASES").expect("ISADIFF_ALU_CASES");
+        let expected_path = std::env::var("ISADIFF_ALU_EXPECTED").expect("ISADIFF_ALU_EXPECTED");
+        let hx = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex");
+        let mut expected: std::collections::HashMap<(String, u32, u32, u32), (u32, u32)> =
+            std::collections::HashMap::new();
+        for line in std::fs::read_to_string(&expected_path).expect("read expected").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 || f[0].starts_with('#') {
+                continue;
+            }
+            expected.insert(
+                (f[0].to_string(), hx(f[1]), hx(f[2]), hx(f[3])),
+                (hx(f[4]), hx(f[5])),
+            );
+        }
+        let mut by_op: std::collections::BTreeMap<String, Vec<[u32; 4]>> =
+            std::collections::BTreeMap::new();
+        let mut keys: std::collections::BTreeMap<String, Vec<(u32, u32, u32)>> =
+            std::collections::BTreeMap::new();
+        for line in std::fs::read_to_string(&cases_path).expect("read cases").lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 4 || f[0].starts_with('#') {
+                continue;
+            }
+            let (a, b, c) = (hx(f[1]), hx(f[2]), hx(f[3]));
+            by_op.entry(f[0].to_string()).or_default().push([a, b, c, 0]);
+            keys.entry(f[0].to_string()).or_default().push((a, b, c));
+        }
+        let host = device(false).expect("a D3D12 device");
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut nan_class = 0usize;
+        let mut bad = Vec::new();
+        let is_nan = |x: u32| (x & 0x7F80_0000) == 0x7F80_0000 && (x & 0x007F_FFFF) != 0;
+        for (op, cases) in &by_op {
+            // compare: cmp, mov v3,0; mov v4,1; cndmask v0,v3,v4,vcc
+            let cmp = |w: u32| vec![w, 0x7E06_0280, 0x7E08_0281, 0x0200_0903];
+            let words: Vec<u32> = match op.as_str() {
+                "v_add_f32" => vec![0x0600_0501],
+                "v_mul_f32" => vec![0x1000_0501],
+                "v_sub_f32" => vec![0x0800_0501],
+                "v_max_f32" => vec![0x2000_0501],
+                "v_and_b32" => vec![0x3600_0501],
+                "v_lshlrev_b32" => vec![0x3400_0501],
+                // v_mov_b32 v0, v3; v_fmac_f32 v0, v1, v2
+                "v_fmac_f32" => vec![0x7E00_0303, 0x5600_0501],
+                "v_cvt_f32_u32" => vec![0x7E00_0D01],
+                "v_cvt_u32_f32" => vec![0x7E00_0F01],
+                "v_fract_f32" => vec![0x7E00_4101],
+                "v_sqrt_f32" => vec![0x7E00_6701],
+                "v_cvt_i32_f32" => vec![0x7E00_1101],
+                "v_fma_f32" => vec![0xD54B_0000, 0x040E_0501],
+                "v_fmamk_f32" => vec![0x5800_0501, 0x3FC0_0000],
+                "v_fmaak_f32" => vec![0x5A00_0501, 0x3FC0_0000],
+                "v_cvt_pkrtz_f16_f32" => vec![0x5E00_0501],
+                "v_readfirstlane_b32" => vec![0x7E0C_0501, 0x7E00_0206],
+                "v_cvt_f32_i32" => vec![0x7E00_0B01],
+                "v_subrev_f32" => vec![0x0A00_0501],
+                "v_min_f32" => vec![0x1E00_0501],
+                "v_or_b32" => vec![0x3800_0501],
+                "v_xor_b32" => vec![0x3A00_0501],
+                "v_not_b32" => vec![0x7E00_6F01],
+                "v_add_nc_u32" => vec![0x4A00_0501],
+                "v_sub_nc_u32" => vec![0x4C00_0501],
+                "v_mul_lo_u32" => vec![0xD569_0000, 0x0002_0501],
+                "s_mov_b32" => vec![0xBE86_0300, 0x7E00_0206],
+                "s_mov_b64_lo" => vec![0xBE86_0400, 0x7E00_0206],
+                "s_mov_b64_hi" => vec![0xBE86_0400, 0x7E00_0207],
+                "s_and_b32" => vec![0x8706_0100, 0x7E00_0206],
+                "s_add_u32" => vec![0x8006_0100, 0x7E00_0206],
+                "s_lshl_b32" => vec![0x8F06_0100, 0x7E00_0206],
+                "s_bfe_u32" => vec![0x9386_0100, 0x7E00_0206],
+                "s_mul_i32" => vec![0x9306_0100, 0x7E00_0206],
+                "s_or_b32" => vec![0x8806_0100, 0x7E00_0206],
+                "s_max_u32" => vec![0x8486_0100, 0x7E00_0206],
+                "s_min_u32" => vec![0x8386_0100, 0x7E00_0206],
+                "s_lshr_b32" => vec![0x9006_0100, 0x7E00_0206],
+                "s_ashr_i32" => vec![0x9106_0100, 0x7E00_0206],
+                "s_wqm_b64_lo" => vec![0xBE86_0A00, 0x7E00_0206],
+                "s_wqm_b64_hi" => vec![0xBE86_0A00, 0x7E00_0207],
+                "v_lshrrev_b32" => vec![0x2C00_0501],
+                "v_lshl_add_u32" => vec![0xD746_0000, 0x040E_0501],
+                "v_cmp_eq_f32" => cmp(0x7C04_0501),
+                "v_cmp_le_f32" => cmp(0x7C06_0501),
+                "v_cmp_gt_f32" => cmp(0x7C08_0501),
+                "v_cmp_ge_f32" => cmp(0x7C0C_0501),
+                "v_cmp_neq_f32" => cmp(0x7C1A_0501),
+                "v_cmp_nlt_f32" => cmp(0x7C1C_0501),
+                "v_cmp_nge_f32" => cmp(0x7C12_0501),
+                "v_cmp_ngt_f32" => cmp(0x7C16_0501),
+                "v_cmp_nlg_f32" => cmp(0x7C14_0501),
+                _ => continue,
+            };
+            let shader = build_valu_cs(&words);
+            let got = run(&host, &shader, cases, None).expect("run");
+            let ks = &keys[op];
+            for (i, &word) in got.iter().enumerate() {
+                let (a, b, c) = ks[i];
+                let (p, z) = expected[&(op.clone(), a, b, c)];
+                total += 1;
+                if word == p || word == z {
+                    matched += 1;
+                } else if is_nan(word) && (is_nan(p) || is_nan(z)) {
+                    // NVIDIA canonicalises a NaN result to 0x7FFFFFFF; AMD's
+                    // model preserves the input payload. Same class, different
+                    // payload: a host-driver difference, not a value difference.
+                    nan_class += 1;
+                } else if bad.len() < 20 {
+                    bad.push(format!(
+                        "{op} A={a:08x} B={b:08x} C={c:08x}: gpu={word:08x} p={p:08x} f={z:08x}"
+                    ));
+                }
+            }
+        }
+        eprintln!("ALU batch: {matched} bit-exact, {nan_class} NaN-class, {total} total");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Scheduling hints must not change a program's arithmetic result. Each
+    /// hint is inserted before `s_add_u32 s6, s0, s1` and the same cases are
+    /// compared with the hint-free program. This checks larp's `DROPPED`
+    /// treatment of the hints; it does not model memory-ordering semantics.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn hint_batch_is_transparent() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0x3FC00000, 0, 0]).collect();
+        let host = device(false).expect("a D3D12 device");
+        let base = build_valu_cs(&[0x8006_0100, 0x7E00_0206]); // s_add s6,s0,s1; v_mov v0,s6
+        let want = run(&host, &base, &cases, None).expect("baseline");
+        for hint in [0xBF8C_0000u32, 0xBFA1_0001, 0xBF8F_0001] {
+            let shader = build_valu_cs(&[hint, 0x8006_0100, 0x7E00_0206]);
+            let got = run(&host, &shader, &cases, None).expect("hint");
+            assert_eq!(got, want, "hint {hint:08x} changed the result");
+        }
+        eprintln!("hint batch: 3 hints x {} cases transparent", cases.len());
+    }
+
+    /// Minimal scalar memory test: store A to the host-bound buffer, load it
+    /// back with `s_load_dwordx4`, and export the loaded dword. The expected
+    /// value is the host-provided A, not an ISA oracle; this checks the
+    /// descriptor/offset lowering and the load/store path.
+    #[cfg(feature = "difftest")]
+    #[ignore = "UAV table descriptor: larp rejects a descriptor address read as data; real SMEM needs a CBV/SRV binding"]
+    #[test]
+    fn s_load_dwordx4_reads_the_buffer() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0, 0, 0]).collect();
+        let body = [
+            0x7E02_0200,             // v_mov_b32 v1, s0
+            0xE070_0000, 0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xF408_0304, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[8:9], 0
+            0x7E00_020C,             // v_mov_b32 v0, s12
+        ];
+        let shader = build_valu_cs(&body);
+        let host = device(false).expect("a D3D12 device");
+        let got = run(&host, &shader, &cases, None).expect("run");
+        assert_eq!(got, vals, "s_load_dwordx4 did not return the stored dword");
+        eprintln!("s_load_dwordx4: {} cases read back", cases.len());
+    }
+
+    /// MUBUF loads from the host-bound buffer: store A, load it with
+    /// `buffer_load_dword{,x2,x4}`, and export the loaded dword. Same
+    /// host-buffer reference as the scalar-load test; checks the descriptor,
+    /// offset and vector-data lowering.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_load_dword_variants_read_the_buffer() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0, 0, 0]).collect();
+        let bodies: [(&str, Vec<u32>); 4] = [
+            (
+                "buffer_load_dword",
+                vec![0x7E02_0200, 0xE070_0000, 0x8002_0100, 0xE030_0000, 0x8002_0000],
+            ),
+            (
+                "buffer_load_dwordx2",
+                vec![0x7E02_0200, 0xE070_0000, 0x8002_0100, 0xE034_0000, 0x8002_0000],
+            ),
+            (
+                "buffer_load_dwordx3",
+                vec![0x7E02_0200, 0xE070_0000, 0x8002_0100, 0xE03C_0000, 0x8002_0000],
+            ),
+            (
+                "buffer_load_dwordx4",
+                vec![0x7E02_0200, 0xE070_0000, 0x8002_0100, 0xE038_0000, 0x8002_0000],
+            ),
+        ];
+        let host = device(false).expect("a D3D12 device");
+        for (name, body) in bodies {
+            let shader = build_valu_cs(&body);
+            let got = run(&host, &shader, &cases, None).expect("run");
+            assert_eq!(got, vals, "{name} did not return the stored dword");
+        }
+        eprintln!("buffer_load_dword/x2/x4: {} cases read back", cases.len());
+    }
+
+    /// A compute program whose SMEM loads read the cases' source words: table
+    /// entry 0 is the output buffer, entry 1 (console dwords 8..15) the source,
+    /// bound by [`run_with_source`]. `s_load_dwordx4` takes both descriptors out
+    /// of the table, `s_lshl_b32 s5, s0, shift` is the case's byte offset,
+    /// `load` reads the source through entry 1's descriptor, and `v0` (dword
+    /// `select` of it) is stored through entry 0's.
+    #[cfg(feature = "difftest")]
+    fn smem_source_cs(extra: &[u32], select: u8) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)]; // the table address's high half
+        words.extend_from_slice(&s_load_dwordx4(8, 4)); // output descriptor, entry 0
+        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // source descriptor, entry 1
+        words.extend_from_slice(extra);
+        words.push(vop1(0x001, 0, sgpr(select)));
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        build_cs_parts(
+            words,
+            1,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![
+                UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            ],
+            StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        )
+    }
+
+    /// SMEM `s_buffer_load_dword` through a table descriptor: each case reads
+    /// the source word at its own byte offset (root constant `s0` << 2).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_buffer_load_dword_reads_the_buffer() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = (0..vals.len() as u32).map(|i| [i, 0, 0, 0]).collect();
+        let load = s_buffer_load_dword(16, 12, 5);
+        let extra = [0x8F05_8200, load[0], load[1]]; // s_lshl s5,s0,2; s_buffer_load_dword s16
+        let shader = smem_source_cs(&extra, 16);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+        assert_eq!(got, vals, "s_buffer_load_dword did not return the source dword");
+        eprintln!("s_buffer_load_dword: {} cases read back", cases.len());
+    }
+
+    /// SMEM `s_buffer_load_dwordx4` through a table descriptor: each case reads
+    /// four source words, one per run of `select` (0..3).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_buffer_load_dwordx4_reads_the_buffer() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+            0x7F800001, 0x00000000, 0x80000000, 0x3FC00000,
+        ];
+        let cases: Vec<[u32; 4]> = (0..4u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for k in 0..4u8 {
+            let load = s_buffer_load_dwordx4(16, 12, 5);
+            let extra = [0x8F05_8400, load[0], load[1]]; // s_lshl s5,s0,4; s_buffer_load_dwordx4
+            let shader = smem_source_cs(&extra, 16 + k);
+            let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+            let want: Vec<u32> = (0..4).map(|i| vals[4 * i + k as usize]).collect();
+            assert_eq!(got, want, "s_buffer_load_dwordx4 dword {k}");
+        }
+        eprintln!("s_buffer_load_dwordx4: 4 dwords x {} cases read back", cases.len());
     }
 }
