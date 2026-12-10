@@ -845,6 +845,22 @@ mod gpu {
         height: u32,
         uav: bool,
     ) -> Result<Vec<u32>, String> {
+        run_textured_n(host, shader, cases, texels, width, height, uav, 1)
+    }
+
+    /// [`run_textured`] returning `out_dwords` dwords per case, which the
+    /// shader stores at the start of the output buffer.
+    #[cfg(feature = "difftest")]
+    fn run_textured_n(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        texels: &[[u32; 4]],
+        width: u32,
+        height: u32,
+        uav: bool,
+        out_dwords: u32,
+    ) -> Result<Vec<u32>, String> {
         let root = host
             .root_signature_for(&[(shader, D3D12_SHADER_VISIBILITY_ALL)])
             .map_err(|e| format!("root signature: {e}"))?;
@@ -871,7 +887,12 @@ mod gpu {
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
             let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(
+                device,
+                4 * n.max(1) * u64::from(out_dwords),
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
             // The texels, into an upload buffer row by row (its rows are the
             // texture's row pitch already: each texel is 16 bytes).
             let upload = buffer(
@@ -1060,7 +1081,8 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                let out_bytes = 4 * u64::from(out_dwords);
+                list.CopyBufferRegion(&back, out_bytes * i as u64, &target, 0, out_bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1083,7 +1105,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len() * out_dwords as usize).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -3131,6 +3153,61 @@ mod gpu {
         let want: Vec<u32> = texels.iter().map(|t| t[0]).collect();
         assert_eq!(got, want, "image_sample_lz did not return the texel");
         eprintln!("image_sample_lz: {} texels sampled", cases.len());
+    }
+
+    /// `image_gather4_lz` at level 0: the four texels of the 2×2 footprint
+    /// around each texel centre, channel x. Their order is the host gather
+    /// order, so the four are compared as a multiset.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn image_gather4_lz_reads_the_texels() {
+        let (w, h) = (4u32, 4u32);
+        let texels = texture_texels(w, h);
+        let cases: Vec<[u32; 4]> = (0..w * h)
+            .map(|i| {
+                let u = (i % w) as f32 + 0.5;
+                let v = (i / w) as f32 + 0.5;
+                [(u / w as f32).to_bits(), (v / h as f32).to_bits(), 0, 0]
+            })
+            .collect();
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_wide_off(3, 8, 4, 0));
+        words.extend_from_slice(&s_load_dwordx4_off(20, 4, 64));
+        for (dst, value) in [(16u8, 0x0000_00C9u32), (17, 0), (18, 0), (19, 0)] {
+            words.push(0xBE80_0000 | (dst as u32) << 16 | 0x03 << 8 | 0xFF);
+            words.push(value);
+        }
+        words.push(vop1(0x001, 1, sgpr(0)));
+        words.push(vop1(0x001, 2, sgpr(1)));
+        words.push(vop1(0x001, 3, sgpr(2)));
+        words.push(0xF11C_0108); // image_gather4_lz v[0:3], v[1], s[8:15], s[16:19]
+        words.push(0x0082_0001);
+        words.push(0x38 << 26 | 0x1E << 18); // buffer_store_dwordx4 v0, 0, s[20:23]
+        words.push(0x80 << 24 | (20 >> 2) << 16);
+        words.push(S_ENDPGM);
+        let shader = texture_cs(
+            words,
+            4,
+            vec![image_used(ResourceType::Srv, 0, 8), image_used(ResourceType::Uav, 16, 4)],
+        );
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = checked_device(false).expect("a D3D12 device");
+        let got = run_textured_n(&host, &shader, &cases, &texels, w, h, false, 4).expect("run");
+        for i in 0..cases.len() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let (x1, y1) = ((x + 1).min(w - 1), (y + 1).min(h - 1));
+            let mut want = vec![
+                texels[(x + y * w) as usize][0],
+                texels[(x1 + y * w) as usize][0],
+                texels[(x + y1 * w) as usize][0],
+                texels[(x1 + y1 * w) as usize][0],
+            ];
+            let mut have = got[4 * i..4 * i + 4].to_vec();
+            want.sort_unstable();
+            have.sort_unstable();
+            assert_eq!(have, want, "gather at ({x},{y})");
+        }
+        eprintln!("image_gather4_lz: {} footprints", cases.len());
     }
 
     /// `image_sample_l`: the level of detail follows the coordinates in the
