@@ -2151,17 +2151,36 @@ mod gpu {
                 "v_cmp_nge_f32" => cmp(0x7C12_0501),
                 "v_cmp_ngt_f32" => cmp(0x7C16_0501),
                 "v_cmp_nlg_f32" => cmp(0x7C14_0501),
+                "v_floor_f32" => vec![0x7E00_4901],
+                "v_and_or_b32" => vec![0xD771_0000, 0x040E_0501],
+                "v_add3_u32" => vec![0xD76D_0000, 0x040E_0501],
+                "v_mul_u32_u24" => vec![0x1600_0501],
+                "v_med3_i32" => vec![0xD558_0000, 0x040E_0501],
+                "v_pk_mul_f16" => vec![0xCC10_0000, 0x1802_0501],
+                "s_min_i32" => vec![0x8306_0100, 0x7E00_0206],
+                "s_cmp_lt_i32" => vec![0xBF04_0100, 0x8506_8081, 0x7E00_0206],
+                "v_cmp_ne_i32" => cmp(0x7D0A_0501),
+                "v_cmp_class_f32" => cmp(0x7D10_0501),
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
             let got = run(&host, &shader, cases, None).expect("run");
             let ks = &keys[op];
+            // Packed 16-bit results carry two NaNs: compare each half.
+            let pk = op == "v_pk_mul_f16";
+            let nan16 = |x: u32| (x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0;
+            let half_ok = |g: u32, w: u32| {
+                ((g & 0xFFFF) == (w & 0xFFFF) || (nan16(g & 0xFFFF) && nan16(w & 0xFFFF)))
+                    && ((g >> 16) == (w >> 16) || (nan16(g >> 16) && nan16(w >> 16)))
+            };
             for (i, &word) in got.iter().enumerate() {
                 let (a, b, c) = ks[i];
                 let (p, z) = expected[&(op.clone(), a, b, c)];
                 total += 1;
                 if word == p || word == z {
                     matched += 1;
+                } else if pk && (half_ok(word, p) || half_ok(word, z)) {
+                    nan_class += 1;
                 } else if is_nan(word) && (is_nan(p) || is_nan(z)) {
                     // NVIDIA canonicalises a NaN result to 0x7FFFFFFF; AMD's
                     // model preserves the input payload. Same class, different
