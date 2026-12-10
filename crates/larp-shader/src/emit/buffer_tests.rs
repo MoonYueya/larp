@@ -564,16 +564,17 @@ mod gpu {
     /// What the view heap holds besides the raw view of the buffer at slot
     /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
     /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// `stride` there. An unordered view of the buffer from element 8 (byte
+    /// 64 at the d16 tests' 8-byte elements; for stores; the translation
+    /// reads a view the program picks from the heap and does not write as a
+    /// shader resource), or with `read` a shader resource view of other
+    /// memory whose first dwords are those.
     #[derive(Clone, Copy)]
-    struct Typed {
+    struct Typed<'a> {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
-        read: Option<[u32; 2]>,
+        read: Option<&'a [u32]>,
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -581,7 +582,7 @@ mod gpu {
     /// shifts (t253) and every other root view the translation declares
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
-    fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+    fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed<'_>>) -> Result<Vec<u32>, String> {
         run_impl(host, shader, cases, typed, None)
     }
 
@@ -592,7 +593,7 @@ mod gpu {
         host: &Host,
         shader: &HostShader,
         cases: &[[u32; 4]],
-        typed: Option<Typed>,
+        typed: Option<Typed<'_>>,
         source: &[u32],
     ) -> Result<Vec<u32>, String> {
         run_impl(host, shader, cases, typed, Some(source))
@@ -602,7 +603,7 @@ mod gpu {
         host: &Host,
         shader: &HostShader,
         cases: &[[u32; 4]],
-        typed: Option<Typed>,
+        typed: Option<Typed<'_>>,
         source: Option<&[u32]>,
     ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
@@ -720,7 +721,7 @@ mod gpu {
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
-                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
+                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), words.len().min(64));
                         b.Unmap(0, None);
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
@@ -1120,7 +1121,7 @@ mod gpu {
     fn run_cases_with(
         shader: &HostShader,
         cases: &[[u32; 4]],
-        typed: Option<Typed>,
+        typed: Option<Typed<'_>>,
         mut check: impl FnMut(&str, [u32; 4], u32),
     ) {
         let _one = super::super::host::GPU_TEST_LOCK
@@ -1267,7 +1268,7 @@ mod gpu {
             for k in 0..2 {
                 for (what, slot, access, out, read) in [
                     ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
+                    ("loaded", 2, load, loads[k], Some(&data[..])),
                 ] {
                     let typed = Typed { slot, format, stride, read };
                     let case = [data[0], data[1], 0, 32 * slot];
@@ -2948,6 +2949,87 @@ mod gpu {
             }
         }
         eprintln!("tbuffer_load_format variants: {}, formats paired with their opcode", matrix.len());
+    }
+
+    /// `buffer_load_format_x/xy/xyzw` of a typed view the program picks from
+    /// the view heap (`R32G32B32A32_FLOAT`): the format comes from the
+    /// descriptor, so the vaddr is the element, whose channels come back as
+    /// the view's floats.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_load_format_channels_of_a_typed_view() {
+        let data: Vec<u32> = (0..16u32).map(|i| 0x3F80_0000 + 0x100 * i).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let slot = 2u32;
+        for (op, channels) in [(0x00u8, 1u32), (0x01, 2), (0x03, 4)] {
+            for element in 0..4u32 {
+                for k in 0..channels {
+                    let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, vgpr(1))]; // the vaddr is the element
+                    body.extend_from_slice(&s_load_dwordx4_off(12, 6, 32 * slot));
+                    body.extend(mubuf(op, 4, 5, 12, true, 0));
+                    body.push(vop1(0x001, 0, vgpr(4 + k as u8)));
+                    let shader = build_cs(&body, true);
+                    let typed =
+                        Typed { slot, format: DXGI_FORMAT_R32G32B32A32_FLOAT, stride: 0, read: Some(&data) };
+                    let got = run(&host, &shader, &[[element, 0, 0, 0]], Some(typed)).expect("run");
+                    let want = data[(4 * element + k) as usize];
+                    assert_eq!(
+                        got[0], want,
+                        "buffer_load_format {op:#04x} element {element} channel {k}: {:#010x} != {want:#010x}",
+                        got[0]
+                    );
+                }
+            }
+        }
+        eprintln!("buffer_load_format_x/xy/xyzw of a typed view: 4 elements, every channel");
+    }
+
+    /// `buffer_store_format_xyzw` of a typed view (`R32G32B32A32_FLOAT`) the
+    /// program picks from the view heap: the element's four channels are the
+    /// four dwords, read back raw from where the view starts (element 8).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_store_format_xyzw_writes_a_typed_view() {
+        let data = [0x3F80_0000u32, 0x4040_0000, 0xC020_0000, 0x3DCC_CCCD];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let slot = 1u32;
+        for k in 0..4 {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)]; // element 0
+            body.extend_from_slice(&s_load_dwordx4_off(12, 6, 32 * slot));
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0)); // store v1..v4
+            body.extend(mubuf(0x0E, 4, 0, 8, false, 8 * 16)); // read the element back
+            body.push(vop1(0x001, 0, vgpr(4 + k as u8)));
+            let shader = build_cs(&body, true);
+            let typed = Typed { slot, format: DXGI_FORMAT_R32G32B32A32_FLOAT, stride: 0, read: None };
+            let got = run(&host, &shader, &[data], Some(typed)).expect("run");
+            assert_eq!(got[0], data[k], "buffer_store_format_xyzw channel {k}: {:#010x}", got[0]);
+        }
+        eprintln!("buffer_store_format_xyzw of a typed view: four channels");
+    }
+
+    /// `buffer_store_format_d16_x` of a typed `R16_FLOAT` view writes the
+    /// VGPR's low half (an f16) to the element.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_store_format_d16_x_writes_one_half() {
+        let halves = [0x3C00u32, 0xBC00, 0x3555, 0x4000, 0x7BFF, 0x0001];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let slot = 1u32;
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)]; // element 0
+        body.extend_from_slice(&s_load_dwordx4_off(12, 6, 32 * slot));
+        body.extend(mubuf(0x84, 1, 5, 12, true, 0)); // store the low half of v1
+        body.extend(mubuf(0x0C, 0, 0, 8, false, 8 * 2)); // read the element back raw
+        let shader = build_cs(&body, true);
+        let typed = Typed { slot, format: DXGI_FORMAT_R16_FLOAT, stride: 0, read: None };
+        let cases: Vec<[u32; 4]> = halves.iter().map(|&h| [h, 0, 0, 0]).collect();
+        let got = run(&host, &shader, &cases, Some(typed)).expect("run");
+        for (i, &h) in halves.iter().enumerate() {
+            assert_eq!(got[i], h & 0xFFFF, "buffer_store_format_d16_x of {h:#06x}: {:#010x}", got[i]);
+        }
+        eprintln!("buffer_store_format_d16_x of a typed view: six halves");
     }
 
     /// `s_movk_i32` sign-extends its 16-bit immediate (which sits in the

@@ -14262,16 +14262,18 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // The store writes the channels the instruction carries; DXIL
+                // takes four values whatever the view's format, so the ones
+                // past them are zeros (a view of that format ignores them).
+                if *offen || *offset != 0 {
+                    return Err("a typed buffer store at an offset");
                 }
                 if scalar_uint {
                     // DXIL requires a full typed-store mask even for a scalar UAV.
                     args.push(self.handle(site, src, false, (10 | u, 0x105))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
+                    args.resize(3 + 4, self.s.m.i32(0));
                     (69, "bufferStore.i32")
                 } else if let Some(place) = half {
                     // Four unsigned integers.
@@ -14280,6 +14282,7 @@ impl<'a> Lower<'a> {
                     args.push(self.handle(site, src, false, (10 | u, 0x405))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
+                    args.resize(3 + 4, self.s.m.i32(0));
                     (69, "bufferStore.i32")
                 } else {
                     args.push(self.handle(site, src, false, (10 | u, 0x409))?);
@@ -14287,6 +14290,8 @@ impl<'a> Lower<'a> {
                     for x in vals {
                         args.push(self.as_float(x));
                     }
+                    let zero = self.s.m.f32(0);
+                    args.resize(3 + 4, zero);
                     (69, "bufferStore.f32")
                 }
             } else {
