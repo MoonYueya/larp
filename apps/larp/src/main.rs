@@ -19,6 +19,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod settings_cmd;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -166,6 +167,14 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// List the layer's settings as a manifest a launcher can build its
+    /// interface from, with each setting's variable, type, values and
+    /// default. With --json, print it as JSON.
+    Settings {
+        /// Print the manifest as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -212,11 +221,16 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // A launcher reads `settings --json` off stdout: nothing may precede it,
+    // so the runtime's start-up (whose D3D12 line prints there) waits.
+    if let Command::Settings { json } = &cli.command {
+        return settings_cmd::run(*json);
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -292,6 +306,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Settings { json } => settings_cmd::run(json),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

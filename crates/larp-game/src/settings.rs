@@ -640,6 +640,946 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
+// ------------------------------------------------------- launcher manifest
+
+/// How a launcher draws a setting's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    /// A switch: [`LauncherSetting::on`] or [`LauncherSetting::off`].
+    Bool,
+    /// A whole number between [`LauncherSetting::min`] and
+    /// [`LauncherSetting::max`], in steps of [`LauncherSetting::step`].
+    Int,
+    /// A number between the same bounds, in steps of the same size.
+    Float,
+    /// One of [`LauncherSetting::choices`].
+    Choice,
+    /// Free text.
+    Text,
+}
+
+impl ValueKind {
+    /// The kind's name in the manifest.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ValueKind::Bool => "bool",
+            ValueKind::Int => "int",
+            ValueKind::Float => "float",
+            ValueKind::Choice => "choice",
+            ValueKind::Text => "string",
+        }
+    }
+}
+
+/// One value of a [`LauncherSetting`] that offers a list.
+#[derive(Debug, Clone, Copy)]
+pub struct LauncherChoice {
+    /// The value written to the environment.
+    pub value: &'static str,
+    /// The label's i18n key, or `""` for the value shown as it is.
+    pub label: &'static str,
+}
+
+/// A setting a launcher offers, as the layer reads it: the environment
+/// variable, how to draw the value, and the value the layer behaves as
+/// when the variable is unset.
+#[derive(Debug, Clone, Copy)]
+pub struct LauncherSetting {
+    /// The launcher's stable id, the key it keeps the value under.
+    pub key: &'static str,
+    /// The environment variable that sets the option.
+    pub env: &'static str,
+    pub kind: ValueKind,
+    /// The launcher's page (tab).
+    pub page: &'static str,
+    /// The label's i18n key, or `""` where the layer has no translation.
+    pub label: &'static str,
+    /// What it does, in one line.
+    pub about: &'static str,
+    /// The values offered; empty for the numeric and text kinds.
+    pub choices: &'static [LauncherChoice],
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+    /// The value offered before the user changes it; `""` leaves the
+    /// variable unset, which is the layer's own default.
+    pub default: &'static str,
+    pub unit: &'static str,
+    /// A switch's on and off values; `""` for every other kind.
+    pub on: &'static str,
+    pub off: &'static str,
+    /// When a change reaches the game, where the layer knows.
+    pub when: Option<When>,
+}
+
+const fn choice(value: &'static str) -> LauncherChoice {
+    LauncherChoice { value, label: "" }
+}
+
+const fn combo(
+    key: &'static str,
+    env: &'static str,
+    page: &'static str,
+    label: &'static str,
+    about: &'static str,
+    choices: &'static [LauncherChoice],
+    default: &'static str,
+    when: When,
+) -> LauncherSetting {
+    LauncherSetting {
+        key,
+        env,
+        kind: ValueKind::Choice,
+        page,
+        label,
+        about,
+        choices,
+        min: None,
+        max: None,
+        step: None,
+        default,
+        unit: "",
+        on: "",
+        off: "",
+        when: Some(when),
+    }
+}
+
+const fn toggle(
+    key: &'static str,
+    env: &'static str,
+    page: &'static str,
+    label: &'static str,
+    about: &'static str,
+    default: &'static str,
+    on: &'static str,
+    off: &'static str,
+    when: When,
+) -> LauncherSetting {
+    LauncherSetting {
+        key,
+        env,
+        kind: ValueKind::Bool,
+        page,
+        label,
+        about,
+        choices: &[],
+        min: None,
+        max: None,
+        step: None,
+        default,
+        unit: "",
+        on,
+        off,
+        when: Some(when),
+    }
+}
+
+const fn int_slider(
+    key: &'static str,
+    env: &'static str,
+    page: &'static str,
+    label: &'static str,
+    about: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    default: &'static str,
+    unit: &'static str,
+    when: When,
+) -> LauncherSetting {
+    LauncherSetting {
+        key,
+        env,
+        kind: ValueKind::Int,
+        page,
+        label,
+        about,
+        choices: &[],
+        min: Some(min),
+        max: Some(max),
+        step: Some(step),
+        default,
+        unit,
+        on: "",
+        off: "",
+        when: Some(when),
+    }
+}
+
+const fn float_slider(
+    key: &'static str,
+    env: &'static str,
+    page: &'static str,
+    label: &'static str,
+    about: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    default: &'static str,
+    unit: &'static str,
+    when: When,
+) -> LauncherSetting {
+    LauncherSetting {
+        key,
+        env,
+        kind: ValueKind::Float,
+        page,
+        label,
+        about,
+        choices: &[],
+        min: Some(min),
+        max: Some(max),
+        step: Some(step),
+        default,
+        unit,
+        on: "",
+        off: "",
+        when: Some(when),
+    }
+}
+
+/// A setting whose values carry a unit.
+const fn with_unit(mut s: LauncherSetting, unit: &'static str) -> LauncherSetting {
+    s.unit = unit;
+    s
+}
+
+const FRAME_RATES: &[LauncherChoice] = &[choice("30"), choice("40"), choice("60")];
+const CARD_TARGETS: &[LauncherChoice] = &[
+    choice(""),
+    choice("7000"),
+    choice("7500"),
+    choice("8000"),
+    choice("8500"),
+    choice("9000"),
+    choice("9500"),
+];
+const SKIP_BINK: &[LauncherChoice] = &[choice("0"), choice("1"), choice("all")];
+const LANGUAGES: &[LauncherChoice] = &[
+    choice("auto"),
+    choice("en"),
+    choice("zh-CN"),
+    choice("zh-TW"),
+    choice("de"),
+    choice("fr"),
+    choice("es"),
+    choice("it"),
+    choice("pl"),
+    choice("pt-BR"),
+    choice("ru"),
+    choice("tr"),
+];
+const REFLEX_MODES: &[LauncherChoice] = &[choice("off"), choice("on"), choice("boost")];
+const DISPLAY_MODES: &[LauncherChoice] = &[
+    choice("windowed"),
+    choice("borderless"),
+    choice("fullscreen"),
+];
+const RESOLUTIONS: &[LauncherChoice] = &[
+    choice(""),
+    choice("1920x1080"),
+    choice("2560x1440"),
+    choice("3840x2160"),
+    choice("3440x1440"),
+    choice("5120x1440"),
+    choice("1664x936"),
+    choice("1280x720"),
+];
+const EXPOSURES: &[LauncherChoice] = &[
+    choice(""),
+    choice("-2.0"),
+    choice("-1.5"),
+    choice("-1.0"),
+    choice("-0.75"),
+    choice("-0.5"),
+    choice("-0.25"),
+    choice("0.0"),
+    choice("+0.25"),
+    choice("+0.5"),
+    choice("+0.75"),
+    choice("+1.0"),
+    choice("+1.5"),
+    choice("+2.0"),
+];
+const PERF_OVERLAYS: &[LauncherChoice] =
+    &[choice(""), choice("off"), choice("mini"), choice("medium")];
+const HUD_PLACEMENTS: &[LauncherChoice] = &[choice("centered"), choice("screen edges")];
+const HUD_SCALES: &[LauncherChoice] = &[
+    choice("50%"),
+    choice("75%"),
+    choice("100%"),
+    choice("125%"),
+    choice("150%"),
+];
+const UPSCALERS: &[LauncherChoice] = &[
+    choice(""),
+    choice("off"),
+    choice("dlss"),
+    choice("fsr"),
+    choice("dittosr"),
+];
+const UPSCALER_MODES: &[LauncherChoice] = &[
+    choice(""),
+    choice("native"),
+    choice("ultra quality"),
+    choice("quality"),
+    choice("balanced"),
+    choice("performance"),
+    choice("ultra performance"),
+];
+const SHARPENING: &[LauncherChoice] = &[
+    choice(""),
+    choice("off"),
+    choice("0.1"),
+    choice("0.2"),
+    choice("0.3"),
+    choice("0.4"),
+    choice("0.5"),
+    choice("0.6"),
+    choice("0.7"),
+    choice("0.8"),
+    choice("0.9"),
+    choice("1"),
+];
+const DLSS_PRESETS: &[LauncherChoice] = &[
+    choice(""),
+    choice("A"),
+    choice("B"),
+    choice("C"),
+    choice("D"),
+    choice("E"),
+    choice("F"),
+    choice("G"),
+    choice("H"),
+    choice("I"),
+    choice("J"),
+    choice("K"),
+    choice("L"),
+    choice("M"),
+    choice("N"),
+    choice("O"),
+];
+const FRAME_GENERATIONS: &[LauncherChoice] = &[
+    choice("off"),
+    choice("2x"),
+    choice("3x"),
+    choice("4x"),
+    choice("5x"),
+    choice("6x"),
+];
+const FRAME_GENERATORS: &[LauncherChoice] = &[
+    choice(""),
+    choice("dlss"),
+    choice("fsr"),
+    choice("mvfg"),
+    choice("ditto"),
+];
+const TEXTURE_DETAILS: &[LauncherChoice] = &[
+    choice(""),
+    choice("full"),
+    choice("1 level down"),
+    choice("2 levels down"),
+];
+const PROMPTS: &[LauncherChoice] = &[
+    choice("auto"),
+    choice("xbox"),
+    choice("playstation"),
+    choice("keys"),
+];
+const DS_SWITCH: &[LauncherChoice] = &[choice("auto"), choice("1"), choice("0")];
+const LIGHTBARS: &[LauncherChoice] = &[
+    choice(""),
+    choice("off"),
+    choice("blue"),
+    choice("red"),
+    choice("amber"),
+    choice("magenta"),
+    choice("white"),
+];
+const VEHICLE_CENTERS: &[LauncherChoice] = &[choice(""), choice("1"), choice("auto"), choice("0")];
+const KEYBOARD_DRIVING: &[LauncherChoice] = &[choice(""), choice("1"), choice("0")];
+const PRELOAD_THREADS: &[LauncherChoice] = &[
+    choice(""),
+    choice("low"),
+    choice("medium"),
+    choice("high"),
+    choice("max"),
+];
+const DSTORAGE_WORKERS: &[LauncherChoice] = &[
+    choice(""),
+    choice("4"),
+    choice("6"),
+    choice("8"),
+    choice("12"),
+    choice("16"),
+    choice("24"),
+];
+const DSTORAGE_STAGING: &[LauncherChoice] = &[
+    choice(""),
+    choice("32"),
+    choice("64"),
+    choice("128"),
+    choice("256"),
+];
+const LOG_LEVELS: &[LauncherChoice] = &[choice("info"), choice("warn,larp=debug")];
+
+/// Every setting a launcher offers, in page order: the environment
+/// variables the launcher writes, their values and their defaults. The
+/// command `larp settings --json` prints this list.
+///
+/// The options the settings file and the in-game menu share with a
+/// variable are the ones in [`SETTINGS`] with that `env`; the rest live
+/// only in the environment and are registered here so that a launcher can
+/// offer them too.
+pub const LAUNCHER_SETTINGS: &[LauncherSetting] = &[
+    // general
+    combo(
+        "frame_rate",
+        "LARP_FRAME_RATE",
+        "general",
+        "setting.frame_rate.label",
+        "Frames a second the title aims for.",
+        FRAME_RATES,
+        "",
+        When::Now,
+    ),
+    with_unit(
+        combo(
+            "card_target",
+            "LARP_CARD_TARGET_MB",
+            "general",
+            "",
+            "The card memory the layer aims to stay under, in MB. Empty: the card's budget less a sixteenth.",
+            CARD_TARGETS,
+            "",
+            When::Now,
+        ),
+        "MB",
+    ),
+    toggle(
+        "reflex_sleep",
+        "LARP_REFLEX_SLEEP",
+        "general",
+        "",
+        "The driver's sleep before the game tick. Off keeps Reflex and its frame-generation markers without it.",
+        "on",
+        "on",
+        "off",
+        When::Now,
+    ),
+    combo(
+        "skip_bink",
+        "LARP_SKIP_BINK",
+        "general",
+        "",
+        "Skip the title's Bink movies: none, once, or all.",
+        SKIP_BINK,
+        "0",
+        When::Now,
+    ),
+    combo(
+        "game_language",
+        "LARP_LANGUAGE",
+        "general",
+        "setting.language.label",
+        "Display language for the menu, performance overlay and advisor.",
+        LANGUAGES,
+        "auto",
+        When::Now,
+    ),
+    combo(
+        "reflex",
+        "LARP_REFLEX",
+        "general",
+        "setting.reflex.label",
+        "The driver starts each frame's game tick as late as the card can take it; boost also holds the highest clock.",
+        REFLEX_MODES,
+        "on",
+        When::Now,
+    ),
+    toggle(
+        "mfg_unlocker",
+        "LARP_MFG_UNLOCKER",
+        "general",
+        "",
+        "The layer's own frame-generation unlocker (RTX 40/50), in place of an external mfg\\winmm.dll.",
+        "0",
+        "1",
+        "0",
+        When::Start("the unlocker's gate is patched once, at the device's start"),
+    ),
+    // display
+    combo(
+        "display_mode",
+        "LARP_DISPLAY_MODE",
+        "display",
+        "",
+        "How the title's window is presented.",
+        DISPLAY_MODES,
+        "windowed",
+        When::Start("the window is made once, at start"),
+    ),
+    combo(
+        "resolution",
+        "LARP_RESOLUTION",
+        "display",
+        "setting.resolution.label",
+        "Output size the title renders at. Empty: the title's own.",
+        RESOLUTIONS,
+        "",
+        When::Start("the title makes its window and back buffers at this size once, at start"),
+    ),
+    toggle(
+        "hdr",
+        "LARP_HDR",
+        "display",
+        "",
+        "HDR10 presentation on a display in HDR mode.",
+        "0",
+        "1",
+        "0",
+        When::Start("the swap chain's colour space is chosen at start"),
+    ),
+    combo(
+        "exposure",
+        "LARP_EXPOSURE",
+        "display",
+        "setting.exposure.label",
+        "Live brightness offset in EV for the finished picture (-2.0 to +2.0).",
+        EXPOSURES,
+        "",
+        When::Now,
+    ),
+    combo(
+        "perf_overlay",
+        "LARP_PERF_OVERLAY",
+        "display",
+        "",
+        "The performance overlay shown at the start: off, small, or medium.",
+        PERF_OVERLAYS,
+        "",
+        When::Now,
+    ),
+    toggle(
+        "no_tearing",
+        "LARP_NO_TEARING",
+        "display",
+        "",
+        "A swap chain that may present without waiting for the display's refresh.",
+        "0",
+        "1",
+        "0",
+        When::Start("the swap chain's flags are chosen at start"),
+    ),
+    combo(
+        "hud_placement",
+        "LARP_HUD_PLACEMENT",
+        "display",
+        "setting.hud_placement.label",
+        "Experimental radar placement on native ultrawide output.",
+        HUD_PLACEMENTS,
+        "centered",
+        When::Now,
+    ),
+    combo(
+        "hud_scale",
+        "LARP_HUD_SCALE",
+        "display",
+        "setting.hud_scale.label",
+        "Experimental radar size, anchored at the bottom left.",
+        HUD_SCALES,
+        "100%",
+        When::Now,
+    ),
+    toggle(
+        "first_person",
+        "LARP_FIRST_PERSON",
+        "display",
+        "setting.first_person.label",
+        "The view from the character's eyes, on foot and driving. F7 switches it too.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+    // graphics
+    combo(
+        "upscaler",
+        "LARP_UPSCALER",
+        "graphics",
+        "setting.upscaler.label",
+        "What upscales the picture: DLSS, FSR or DittoSR, in place of the title's own. Empty: the layer's choice.",
+        UPSCALERS,
+        "",
+        When::Reset,
+    ),
+    combo(
+        "upscaler_scale",
+        "LARP_UPSCALER_SCALE",
+        "graphics",
+        "setting.upscaler_mode.label",
+        "Render size while an upscaler is on, each side as a part of the output's.",
+        UPSCALER_MODES,
+        "",
+        When::Reset,
+    ),
+    combo(
+        "sharpening",
+        "LARP_SHARPENING",
+        "graphics",
+        "setting.upscaler_sharpening.label",
+        "Sharpening of the upscaled picture.",
+        SHARPENING,
+        "",
+        When::Now,
+    ),
+    combo(
+        "dlss_preset",
+        "LARP_DLSS_PRESET",
+        "graphics",
+        "",
+        "The DLSS preset asked of NGX: A to O, or blank for the layer's default (M).",
+        DLSS_PRESETS,
+        "",
+        When::Start("NGX reads the preset once, when it starts"),
+    ),
+    combo(
+        "frame_generation",
+        "LARP_FRAME_GENERATION",
+        "graphics",
+        "setting.frame_generation.label",
+        "Pictures generated between the title's frames (2x to 6x).",
+        FRAME_GENERATIONS,
+        "off",
+        When::Now,
+    ),
+    combo(
+        "frame_generator",
+        "LARP_FRAME_GENERATOR",
+        "graphics",
+        "setting.frame_generator.label",
+        "What generates the pictures between the title's frames. Empty: the layer's choice.",
+        FRAME_GENERATORS,
+        "",
+        When::Now,
+    ),
+    combo(
+        "texture_detail",
+        "LARP_TEXTURE_DETAIL",
+        "graphics",
+        "setting.texture_detail.label",
+        "Streamed textures one or two levels coarser than the title asks for.",
+        TEXTURE_DETAILS,
+        "",
+        When::Now,
+    ),
+    toggle(
+        "stretch",
+        "LARP_STRETCH",
+        "graphics",
+        "",
+        "Stretch the picture to the output when the aspect ratios differ.",
+        "0",
+        "1",
+        "0",
+        When::Start("the render targets are sized at start"),
+    ),
+    // input
+    combo(
+        "prompts",
+        "LARP_PROMPTS",
+        "input",
+        "",
+        "The prompt icons' style.",
+        PROMPTS,
+        "auto",
+        When::Now,
+    ),
+    toggle(
+        "prompt_icons",
+        "LARP_PROMPT_ICONS",
+        "input",
+        "",
+        "The keyboard and mouse's native key icons in place of the pad's pictures.",
+        "off",
+        "native",
+        "off",
+        When::Start("the prompt hooks are placed once, at start"),
+    ),
+    float_slider(
+        "mouse_sens",
+        "LARP_MOUSE_SENS",
+        "input",
+        "",
+        "Look sensitivity of the mouse.",
+        0.1,
+        3.0,
+        0.05,
+        "1.0",
+        "\u{00d7}",
+        When::Now,
+    ),
+    float_slider(
+        "ads_sens",
+        "LARP_ADS_SENS",
+        "input",
+        "",
+        "Look sensitivity while aiming down sights.",
+        0.1,
+        3.0,
+        0.05,
+        "1.0",
+        "\u{00d7}",
+        When::Now,
+    ),
+    float_slider(
+        "walk_scale",
+        "LARP_WALK_SCALE",
+        "input",
+        "",
+        "The left stick's length while the walk key is held.",
+        0.1,
+        1.0,
+        0.05,
+        "0.4",
+        "\u{00d7}",
+        When::Now,
+    ),
+    toggle(
+        "invert_y",
+        "LARP_MOUSE_INVERT_Y",
+        "input",
+        "",
+        "Invert the mouse's vertical look.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+    toggle(
+        "wheel_invert",
+        "LARP_WHEEL_SCROLL_INVERT",
+        "input",
+        "",
+        "Invert the mouse wheel's direction.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+    combo(
+        "ds_triggers",
+        "LARP_DS_TRIGGERS",
+        "input",
+        "",
+        "DualSense adaptive triggers: auto (on when a pad is connected), on, or off.",
+        DS_SWITCH,
+        "auto",
+        When::Now,
+    ),
+    combo(
+        "ds_haptics",
+        "LARP_DS_HAPTICS",
+        "input",
+        "",
+        "DualSense haptics: auto (on when a PlayStation pad is connected), on, or off.",
+        DS_SWITCH,
+        "auto",
+        When::Now,
+    ),
+    combo(
+        "ds_lightbar",
+        "LARP_DS_LIGHTBAR",
+        "input",
+        "",
+        "The DualSense's light bar: the title's dynamic colours, off, or a fixed colour.",
+        LIGHTBARS,
+        "",
+        When::Now,
+    ),
+    combo(
+        "vehicle_center",
+        "LARP_VEHICLE_AUTO_CENTER",
+        "input",
+        "",
+        "Centre the camera behind the car, always, by speed, or never.",
+        VEHICLE_CENTERS,
+        "",
+        When::Now,
+    ),
+    combo(
+        "keyboard_driving",
+        "LARP_KEYBOARD_DRIVING",
+        "input",
+        "",
+        "W/S as throttle and brake in cars, boats and bikes.",
+        KEYBOARD_DRIVING,
+        "",
+        When::Start("the driving bindings are made once, at start"),
+    ),
+    // performance
+    combo(
+        "preload_threads",
+        "LARP_PRELOAD_THREADS",
+        "performance",
+        "",
+        "Preload workers: the layer's choice, low, medium, high, or one per core.",
+        PRELOAD_THREADS,
+        "",
+        When::Start("the preload's workers are started once, at start"),
+    ),
+    combo(
+        "dstorage_workers",
+        "LARP_DSTORAGE_WORKERS",
+        "performance",
+        "",
+        "DirectStorage workers.",
+        DSTORAGE_WORKERS,
+        "",
+        When::Start("the storage queues' workers are started once, at start"),
+    ),
+    combo(
+        "dstorage_staging",
+        "LARP_DSTORAGE_STAGING_MB",
+        "performance",
+        "",
+        "DirectStorage staging buffer, in MB.",
+        DSTORAGE_STAGING,
+        "",
+        When::Start("the storage queues' buffers are made once, at start"),
+    ),
+    int_slider(
+        "pipeline_wait",
+        "LARP_PIPELINE_WAIT_MS",
+        "performance",
+        "",
+        "Opt-in per-frame wait budget for graphics pipelines, in ms.",
+        0.0,
+        24.0,
+        1.0,
+        "0",
+        " ms",
+        When::Now,
+    ),
+    int_slider(
+        "memcheck_ttl",
+        "LARP_MEMCHECK_TTL_MS",
+        "performance",
+        "",
+        "How long a checked memory region stays kept, in ms. 0: no cache.",
+        0.0,
+        5000.0,
+        250.0,
+        "1000",
+        " ms",
+        When::Now,
+    ),
+    toggle(
+        "retire_thread",
+        "LARP_RETIRE_THREAD",
+        "performance",
+        "",
+        "Retire graphics objects on a thread of their own instead of inline.",
+        "1",
+        "1",
+        "0",
+        When::Now,
+    ),
+    toggle(
+        "residency",
+        "LARP_RESIDENCY_PRIORITY",
+        "performance",
+        "",
+        "Raise the process's memory residency priority.",
+        "0",
+        "1",
+        "0",
+        When::Start("the process's priority is set once, at start"),
+    ),
+    toggle(
+        "copy_merge",
+        "LARP_COPY_MERGE",
+        "performance",
+        "",
+        "Merge copy-only command lists.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+    toggle(
+        "keep_drawn",
+        "LARP_KEEP_DRAWN_PIPELINES",
+        "performance",
+        "",
+        "Keep graphics pipelines that earlier runs drew with resident.",
+        "1",
+        "1",
+        "0",
+        When::Now,
+    ),
+    toggle(
+        "nvapi_cvv",
+        "LARP_CVV",
+        "performance",
+        "setting.nvapi_cvv.label",
+        "Opt-in NVIDIA NVAPI CPU-visible VRAM where the card has an expanded BAR1.",
+        "0",
+        "1",
+        "0",
+        When::Start("host GPU upload buffers are chosen once at device startup"),
+    ),
+    // diagnostics
+    combo(
+        "log_level",
+        "LARP_LOG",
+        "diagnostics",
+        "",
+        "The log's filter: information only, or with the layer's debug lines.",
+        LOG_LEVELS,
+        "info",
+        When::Start("the log's filter is read once, at start"),
+    ),
+    toggle(
+        "card_times",
+        "LARP_CARD_TIMES",
+        "diagnostics",
+        "",
+        "Per-frame GPU timing in the log.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+    toggle(
+        "dred",
+        "LARP_D3D12_DRED",
+        "diagnostics",
+        "",
+        "D3D12 device-removed data, kept for a crash report.",
+        "0",
+        "1",
+        "0",
+        When::Start("device-removed debugging is enabled once, at device startup"),
+    ),
+    toggle(
+        "frame_ring",
+        "LARP_FRAME_RING",
+        "diagnostics",
+        "",
+        "Keep a ring of recent frames for a capture.",
+        "0",
+        "1",
+        "0",
+        When::Now,
+    ),
+];
+
+/// Every setting a launcher offers, in page order: [`LAUNCHER_SETTINGS`].
+pub fn launcher_settings() -> &'static [LauncherSetting] {
+    LAUNCHER_SETTINGS
+}
 #[cfg(test)]
 mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
@@ -664,6 +1604,166 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+}
+#[cfg(test)]
+mod launcher_tests {
+    use super::{LAUNCHER_SETTINGS, SETTINGS, ValueKind};
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_launcher_key_and_environment_variable_is_unique() {
+        let mut keys = HashSet::new();
+        let mut envs = HashSet::new();
+        for s in LAUNCHER_SETTINGS {
+            assert!(keys.insert(s.key), "{} twice", s.key);
+            assert!(!s.env.is_empty(), "{} has no environment variable", s.key);
+            assert!(envs.insert(s.env), "{} twice", s.env);
+        }
+    }
+
+    #[test]
+    fn every_kind_has_the_fields_it_needs() {
+        let pages = [
+            "general",
+            "display",
+            "graphics",
+            "input",
+            "performance",
+            "diagnostics",
+        ];
+        for s in LAUNCHER_SETTINGS {
+            assert!(pages.contains(&s.page), "{}: page {}", s.key, s.page);
+            match s.kind {
+                ValueKind::Bool => {
+                    assert!(s.choices.is_empty(), "{}: a switch offers no list", s.key);
+                    assert!(
+                        s.min.is_none() && s.max.is_none() && s.step.is_none(),
+                        "{}: a switch has no bounds",
+                        s.key
+                    );
+                    assert_ne!(s.on, s.off, "{}: on and off are the same", s.key);
+                    assert!(
+                        s.default.is_empty() || s.default == s.on || s.default == s.off,
+                        "{}: default {} is neither on nor off",
+                        s.key,
+                        s.default
+                    );
+                }
+                ValueKind::Choice => {
+                    assert!(s.choices.len() >= 2, "{}: one choice", s.key);
+                    let mut values = HashSet::new();
+                    for c in s.choices {
+                        assert!(
+                            values.insert(c.value),
+                            "{}: choice {} twice",
+                            s.key,
+                            c.value
+                        );
+                    }
+                    assert!(
+                        s.default.is_empty() || values.contains(s.default),
+                        "{}: default {} is no choice",
+                        s.key,
+                        s.default
+                    );
+                    assert!(
+                        s.min.is_none() && s.max.is_none() && s.step.is_none(),
+                        "{}: a list has no bounds",
+                        s.key
+                    );
+                }
+                ValueKind::Int | ValueKind::Float => {
+                    assert!(s.choices.is_empty(), "{}: a slider offers no list", s.key);
+                    let (min, max, step) = (s.min.unwrap(), s.max.unwrap(), s.step.unwrap());
+                    assert!(min <= max, "{}: min above max", s.key);
+                    assert!(step > 0.0, "{}: step {}", s.key, step);
+                    if !s.default.is_empty() {
+                        let v: f64 = s
+                            .default
+                            .parse()
+                            .unwrap_or_else(|_| panic!("{}: default {}", s.key, s.default));
+                        assert!(
+                            v >= min && v <= max,
+                            "{}: default {} outside {}..={}",
+                            s.key,
+                            v,
+                            min,
+                            max
+                        );
+                        let steps = (v - min) / step;
+                        assert!(
+                            (steps - steps.round()).abs() < 1e-9,
+                            "{}: default {} off the step",
+                            s.key,
+                            v
+                        );
+                    }
+                }
+                ValueKind::Text => {
+                    assert!(s.choices.is_empty(), "{}: text offers no list", s.key);
+                    assert!(
+                        s.min.is_none() && s.max.is_none() && s.step.is_none(),
+                        "{}: text has no bounds",
+                        s.key
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every variable the settings file and the menu register is in the
+    /// launcher's list too, with the values the registry offers.
+    #[test]
+    fn the_manifest_covers_every_registered_environment_variable() {
+        for setting in SETTINGS.iter().filter(|s| s.env.is_some()) {
+            let env = setting.env.unwrap();
+            let manifest = LAUNCHER_SETTINGS
+                .iter()
+                .find(|s| s.env == env)
+                .unwrap_or_else(|| panic!("{env} is not in the launcher's manifest"));
+            if !setting.choices.is_empty() && manifest.kind != ValueKind::Bool {
+                let offered: Vec<&str> = manifest.choices.iter().map(|c| c.value).collect();
+                // The manifest may add the layer's own "auto" (unset) value,
+                // but every value of the registry must be offered.
+                for c in setting.choices {
+                    assert!(
+                        offered.contains(&c.text),
+                        "{env}: {} is not offered",
+                        c.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_launcher_variables_the_reports_named_are_there() {
+        for env in [
+            "LARP_CARD_TARGET_MB",
+            "LARP_DLSS_PRESET",
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_RATE",
+            "LARP_REFLEX_SLEEP",
+            "LARP_MFG_UNLOCKER",
+        ] {
+            assert!(
+                LAUNCHER_SETTINGS.iter().any(|s| s.env == env),
+                "{env} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn every_label_is_an_existing_message() {
+        for s in LAUNCHER_SETTINGS.iter().filter(|s| !s.label.is_empty()) {
+            assert!(
+                larp_core::i18n::lookup(s.label).is_some(),
+                "{}: no message {}",
+                s.key,
+                s.label
+            );
         }
     }
 }
