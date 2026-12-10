@@ -2966,6 +2966,259 @@ mod gpu {
         eprintln!("ds_read/write_b32: {} cases", cases.len());
     }
 
+    /// A [`ds_read_write_roundtrip`]-style program with `update` as the
+    /// read-modify-write opcode word: write A to LDS[0], update with B, read
+    /// back. The expected word is `want(A, B)`.
+    #[cfg(feature = "difftest")]
+    fn ds_update_matches(want: impl Fn(u32, u32) -> u32, update: u32, name: &str) {
+        let vals = [
+            0x00000000u32, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0x0000FFFF,
+            0xFFFF0000, 0xAAAAAAAA, 0x55555555, 0x01234567, 0x89ABCDEF,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.extend([
+            vop1(0x001, 0, 0x80), // v_mov_b32 v0, 0 (address)
+            0xD834_0000,          // ds_write_b32 v0, v1, offset 0
+            0x0000_0100,
+            update, // read-modify-write v0, v2
+            0x0000_0200,
+            0xD8D8_0000, // ds_read_b32 v0, v0
+            0x0000_0000,
+        ]);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let shader = build_cs_parts(
+            words,
+            8,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Uav, 0, 4)],
+            StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+        );
+        let got = run(&host, &shader, &cases, None).expect("run");
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(got[i], want(c[0], c[1]), "{name} case {i}: {c:?}");
+        }
+        eprintln!("{name}: {} cases", cases.len());
+    }
+
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_add_u32_updates_the_value() {
+        ds_update_matches(u32::wrapping_add, 0xD800_0000, "ds_add_u32");
+    }
+
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_or_u32_updates_the_value() {
+        ds_update_matches(|a, b| a | b, 0xD828_0000, "ds_or_u32");
+    }
+
+    /// `ds_write2_b32` at offsets 0/4, then `ds_read2_b32` with the same
+    /// offsets: the pair comes back in v0/v1, stored as two separate programs.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_write2_read2_roundtrip() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000,
+            0xFFC00000, 0x7F800001, 0x00001C04, 0xFFFFFFFF, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut out = Vec::new();
+        for pick_second in [false, true] {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, sgpr(i)));
+            }
+            words.extend([
+                vop1(0x001, 0, 0x80), // v_mov_b32 v0, 0 (address)
+                0xD838_0400,          // ds_write2_b32 v0, v1, v2 (offsets 0, 4)
+                0x0002_0100,
+                0xD8DC_0400, // ds_read2_b32 v0, v0 (offsets 0, 4) -> v0, v1
+                0x0000_0000,
+            ]);
+            if pick_second {
+                words.push(vop1(0x001, 0, 0x101)); // v_mov_b32 v0, v1
+            }
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+            let shader = build_cs_parts(
+                words,
+                8,
+                vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                vec![image_used(ResourceType::Uav, 0, 4)],
+                StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+            );
+            out.push(run(&host, &shader, &cases, None).expect("run"));
+        }
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(out[0][i], c[0], "write2/read2 first word, case {i}");
+            assert_eq!(out[1][i], c[1], "write2/read2 second word, case {i}");
+        }
+        eprintln!("ds_write2/read2_b32: {} cases", cases.len());
+    }
+
+    /// `buffer_atomic_add` on the output UAV: the program stores A at element
+    /// 0, atomically adds B, and the harness copies element 0 back (one thread,
+    /// one dispatch per case, so nothing leaks between cases).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_atomic_add_updates_the_element() {
+        let vals = [
+            0x00000000u32, 0x00000001, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF,
+            0x0000FFFF, 0xFFFF0000, 0xAAAAAAAA, 0x55555555, 0x01234567,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.push(vop1(0x001, 0, 0x80)); // v_mov_b32 v0, 0 (address)
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0)); // [0] = A
+        words.extend_from_slice(&mubuf(0x032, 2, 0, 8, false, 0)); // atomic_add v2 at [v0]
+        words.push(S_ENDPGM);
+        let shader = build_cs_parts(
+            words,
+            8,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Uav, 0, 4)],
+            StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+        );
+        let got = run(&host, &shader, &cases, None).expect("run");
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(got[i], c[0].wrapping_add(c[1]), "atomic add case {i}: {c:?}");
+        }
+        eprintln!("buffer_atomic_add: {} cases", cases.len());
+    }
+
+    /// `v_mbcnt_lo_u32_b32` / `v_mbcnt_hi_u32_b32` over a full wave32: every
+    /// lane adds its count into output element 0 with `buffer_atomic_add`, so
+    /// the sums are 0+...+31 = 496 for the low mask and 0 for the high one
+    /// (wave32 leaves EXEC_HI empty).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_mbcnt_counts_the_lanes_below() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut sums = Vec::new();
+        for op in [0x365u32, 0x366] {
+            let mut body = vec![
+                vop1(0x001, 0, 0x80),    // v_mov_b32 v0, 0 (address)
+                vop1(0x037, 1, vgpr(2)), // v_not_b32 v1, v2 (all ones)
+                0xD400_0003 | op << 16,  // v_mbcnt_*_u32_b32 v3, v1, v2
+                0x0002_0501,
+            ];
+            body.extend_from_slice(&mubuf(0x032, 3, 0, 8, false, 0));
+            body.push(S_ENDPGM);
+            let shader = build_cs_with(&body, false, [32, 1, 1], false, false);
+            let got = run(&host, &shader, &[[0, 0, 0, 0]], None).expect("run");
+            sums.push(got[0]);
+        }
+        assert_eq!(sums[0], 496, "mbcnt_lo lane sum");
+        assert_eq!(sums[1], 0, "mbcnt_hi lane sum in wave32");
+        eprintln!("v_mbcnt sums: lo {}, hi {}", sums[0], sums[1]);
+    }
+
+    /// `v_readlane_b32`: v1 holds each lane's index (from `v_mbcnt_lo`), the
+    /// scalar case word picks the lane to read, and every lane adds that
+    /// value into output element 0. Case `i` reads lane `i`, so the target
+    /// accumulates 32·i per dispatch; the harness copies after each, giving
+    /// 32·(0+…+i) = 16·i·(i+1).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_readlane_reads_the_selected_lane() {
+        let cases: Vec<[u32; 4]> = (0..32u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut body = vec![
+            vop1(0x001, 0, 0x80),    // v_mov_b32 v0, 0 (address)
+            vop1(0x037, 5, vgpr(0)), // v_not_b32 v5, v0 (all ones)
+            0xD765_0001,             // v_mbcnt_lo_u32_b32 v1, v5, v0
+            0x0002_0105,
+            0xD760_0006, // v_readlane_b32 s6, v1, s0
+            0x0000_0101,
+            vop1(0x001, 3, sgpr(6)), // v_mov_b32 v3, s6
+        ];
+        body.extend_from_slice(&mubuf(0x032, 3, 0, 8, false, 0));
+        body.push(S_ENDPGM);
+        let shader = build_cs_with(&body, false, [32, 1, 1], false, false);
+        let got = run(&host, &shader, &cases, None).expect("run");
+        for (i, &word) in got.iter().enumerate() {
+            assert_eq!(word, 16 * (i as u32) * (i as u32 + 1), "case {i}");
+        }
+        eprintln!("v_readlane_b32: 32 lanes");
+    }
+
+    /// `v_permlane16_b32` / `v_permlanex16_b32`: the 64-bit selector nibbles
+    /// are `i` (0..15), so every lane picks its own column. Lanes 0-15 hold
+    /// their index, 16-31 hold index+1000; only lanes 16-31 add their read
+    /// value. `permlane16` reads its own row (1016+0..15), `permlanex16` the
+    /// other row of the half (0..15).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_permlane_picks_within_the_row() {
+        let cases = [[0x7654_3210u32, 0xFEDC_BA98, 0, 0]];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut sums = Vec::new();
+        for op in [0x377u32, 0x378] {
+            let mut body = vec![
+                vop1(0x001, 0, 0x80),    // v_mov_b32 v0, 0
+                vop1(0x037, 1, vgpr(0)), // v_not_b32 v1, v0 (all ones)
+                0xD765_0001,             // v_mbcnt_lo_u32_b32 v1, v1, v0
+                0x0002_0101,
+                vop1(0x001, 6, 0xFF), // v_mov_b32 v6, 1000
+                0x0000_03E8,
+                0x4A0E_0D01, // v_add_nc_u32 v7, v1, v6
+                vop1(0x001, 5, 0xFF), // v_mov_b32 v5, 16
+                0x0000_0010,
+                0x7D8C_0B01, // v_cmp_ge_u32 vcc, v1, v5
+                0x0204_0F01, // v_cndmask_b32 v2, v1, v7, vcc
+                0xD400_0004 | op << 16, // v_permlane* v4, v2, s0, s1
+                0x0004_0102,
+                0x0208_0900, // v_cndmask_b32 v4, v0, v4, vcc (lane >= 16 only)
+            ];
+            body.extend_from_slice(&mubuf(0x032, 4, 0, 8, false, 0));
+            body.push(S_ENDPGM);
+            let shader = build_cs_with(&body, false, [32, 1, 1], false, false);
+            let got = run(&host, &shader, &cases, None).expect("run");
+            sums.push(got[0]);
+        }
+        assert_eq!(sums[0], 16376, "permlane16 sum");
+        assert_eq!(sums[1], 120, "permlanex16 sum");
+        eprintln!("v_permlane sums: 16 {}, x16 {}", sums[0], sums[1]);
+    }
+
     /// MUBUF stores of 1 to 4 dwords: the root constants are stored, then
     /// each dword is read back with a plain load.
     #[cfg(feature = "difftest")]
