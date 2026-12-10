@@ -57,6 +57,7 @@ pub mod dlss;
 pub mod dlssfg;
 /// The decode pass of DLSS Ray Reconstruction's guides.
 mod rrdecode;
+mod hitdist;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

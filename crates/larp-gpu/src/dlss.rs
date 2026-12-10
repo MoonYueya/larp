@@ -1945,6 +1945,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             },
             None => None,
         };
+        // The title's specular hit distance, where the quality switch asks
+        // for it: unpacked on this list before the evaluation, handed over
+        // below. Off: untouched.
+        let hit = if feature.rr && crate::hitdist::wanted() {
+            crate::hitdist::unpack(list, title_vectors as usize, title_depth as usize, render)
+        } else {
+            None
+        };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -1966,6 +1974,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
                 // Normals with roughness in their alpha (made packed).
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                if crate::hitdist::wanted() {
+                    // No guide this frame: clear the slot, ray reconstruction
+                    // goes on without it (said once where it is taken).
+                    map.set_resource(
+                        c"DLSSD.SpecularHitDistance",
+                        hit.as_ref().map_or(std::ptr::null_mut(), |texture| texture.as_raw()),
+                    );
+                }
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
                 // The feature's own copy: it lives as long as the map.

@@ -4353,6 +4353,18 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // DLSS Ray Reconstruction's hit distance: the temporal resolve's
+        // inputs, before the target is aliased (`crate::hitdist`).
+        if p.stages.first().is_some_and(|s| crate::hitdist::is_resolve(&s.shader.hash)) {
+            let srv = |slot: usize, dwords: u64| -> Option<usize> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                match crate::descriptor::view(base + dwords * 4)? {
+                    View::Shader(r, _) => Some(r),
+                    _ => None,
+                }
+            };
+            crate::hitdist::capture(list, srv(0, 528), srv(0, 448), srv(1, 16).unwrap_or(0));
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -7119,6 +7131,18 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // DLSS Ray Reconstruction's hit distance: the temporal resolve's
+        // inputs, before the target is aliased (`crate::hitdist`).
+        if p.stages.first().is_some_and(|s| crate::hitdist::is_resolve(&s.shader.hash)) {
+            let srv = |slot: usize, dwords: u64| -> Option<usize> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                match crate::descriptor::view(base + dwords * 4)? {
+                    View::Shader(r, _) => Some(r),
+                    _ => None,
+                }
+            };
+            crate::hitdist::capture(list, srv(0, 528), srv(0, 448), srv(1, 16).unwrap_or(0));
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
