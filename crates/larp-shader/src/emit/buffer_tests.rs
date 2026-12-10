@@ -199,6 +199,22 @@ mod gpu {
         [0x3D << 26 | 0x0A << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
     }
 
+    /// SMEM `s_load_dwordx8/x16 s[dst:..], s[base:base+1], offset` (no
+    /// soffset); `op` is the SMEM opcode (3 x8, 4 x16).
+    #[cfg(feature = "difftest")]
+    const fn s_load_wide_off(op: u32, dst: u8, base: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            offset & 0x1F_FFFF | 125 << 25,
+        ]
+    }
+
+    /// SMEM `s_buffer_load_dword*` of any width: `op` 9 x2, 11 x8, 12 x16.
+    #[cfg(feature = "difftest")]
+    const fn s_buffer_load_wide(op: u32, dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
+    }
+
     /// A one-thread console compute program: 4 dwords of root constants in
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
@@ -1955,10 +1971,10 @@ mod gpu {
     /// `load` reads the source through entry 1's descriptor, and `v0` (dword
     /// `select` of it) is stored through entry 0's.
     #[cfg(feature = "difftest")]
-    fn smem_source_cs(extra: &[u32], select: u8) -> HostShader {
+    fn smem_source_cs(source_desc: &[u32], extra: &[u32], select: u8) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)]; // the table address's high half
         words.extend_from_slice(&s_load_dwordx4(8, 4)); // output descriptor, entry 0
-        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // source descriptor, entry 1
+        words.extend_from_slice(source_desc); // source descriptor, entry 1 (console dword 8)
         words.extend_from_slice(extra);
         words.push(vop1(0x001, 0, sgpr(select)));
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
@@ -1990,7 +2006,7 @@ mod gpu {
         let cases: Vec<[u32; 4]> = (0..vals.len() as u32).map(|i| [i, 0, 0, 0]).collect();
         let load = s_buffer_load_dword(16, 12, 5);
         let extra = [0x8F05_8200, load[0], load[1]]; // s_lshl s5,s0,2; s_buffer_load_dword s16
-        let shader = smem_source_cs(&extra, 16);
+        let shader = smem_source_cs(&s_load_dwordx4_off(12, 4, 32), &extra, 16);
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let host = device(false).expect("a D3D12 device");
         let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
@@ -2014,11 +2030,108 @@ mod gpu {
         for k in 0..4u8 {
             let load = s_buffer_load_dwordx4(16, 12, 5);
             let extra = [0x8F05_8400, load[0], load[1]]; // s_lshl s5,s0,4; s_buffer_load_dwordx4
-            let shader = smem_source_cs(&extra, 16 + k);
+            let shader = smem_source_cs(&s_load_dwordx4_off(12, 4, 32), &extra, 16 + k);
             let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
             let want: Vec<u32> = (0..4).map(|i| vals[4 * i + k as usize]).collect();
             assert_eq!(got, want, "s_buffer_load_dwordx4 dword {k}");
         }
         eprintln!("s_buffer_load_dwordx4: 4 dwords x {} cases read back", cases.len());
+    }
+
+    /// `n` distinct source words for the SMEM width tests.
+    #[cfg(feature = "difftest")]
+    fn smem_words(n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| 0x3F80_0000u32.wrapping_add(i.wrapping_mul(0x0001_0001))).collect()
+    }
+
+    /// SMEM `s_load_dwordx8` of the source descriptor: its first four dwords
+    /// are still the buffer, and `s_buffer_load_dword` reads through them.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_load_dwordx8_descriptor_reads_the_buffer() {
+        let vals = smem_words(12);
+        let cases: Vec<[u32; 4]> = (0..12u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let load = s_buffer_load_dword(24, 16, 5);
+        let extra = [0x8F05_8200, load[0], load[1]]; // s_lshl s5,s0,2; s_buffer_load_dword s24
+        let shader = smem_source_cs(&s_load_wide_off(3, 16, 4, 32), &extra, 24);
+        let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+        assert_eq!(got, vals, "s_load_dwordx8 descriptor did not read the source");
+        eprintln!("s_load_dwordx8 descriptor: {} cases read back", cases.len());
+    }
+
+    /// SMEM `s_load_dwordx16` of the source descriptor (entries 1 and 2).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_load_dwordx16_descriptor_reads_the_buffer() {
+        let vals = smem_words(12);
+        let cases: Vec<[u32; 4]> = (0..12u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let load = s_buffer_load_dword(32, 16, 5);
+        let extra = [0x8F05_8200, load[0], load[1]]; // s_lshl s5,s0,2; s_buffer_load_dword s32
+        let shader = smem_source_cs(&s_load_wide_off(4, 16, 4, 32), &extra, 32);
+        let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+        assert_eq!(got, vals, "s_load_dwordx16 descriptor did not read the source");
+        eprintln!("s_load_dwordx16 descriptor: {} cases read back", cases.len());
+    }
+
+    /// SMEM `s_buffer_load_dwordx2`: two source words per case, one per run
+    /// of `select` (0..1).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_buffer_load_dwordx2_reads_the_buffer() {
+        let vals = smem_words(12);
+        let cases: Vec<[u32; 4]> = (0..6u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for k in 0..2u8 {
+            let load = s_buffer_load_wide(9, 16, 12, 5);
+            let extra = [0x8F05_8300, load[0], load[1]]; // s_lshl s5,s0,3; s_buffer_load_dwordx2
+            let shader = smem_source_cs(&s_load_dwordx4_off(12, 4, 32), &extra, 16 + k);
+            let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+            let want: Vec<u32> = (0..6).map(|i| vals[2 * i + k as usize]).collect();
+            assert_eq!(got, want, "s_buffer_load_dwordx2 dword {k}");
+        }
+        eprintln!("s_buffer_load_dwordx2: 2 dwords x {} cases read back", cases.len());
+    }
+
+    /// SMEM `s_buffer_load_dwordx8`: eight source words per case.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_buffer_load_dwordx8_reads_the_buffer() {
+        let vals = smem_words(24);
+        let cases: Vec<[u32; 4]> = (0..3u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for k in 0..8u8 {
+            let load = s_buffer_load_wide(11, 16, 12, 5);
+            let extra = [0x8F05_8500, load[0], load[1]]; // s_lshl s5,s0,5; s_buffer_load_dwordx8
+            let shader = smem_source_cs(&s_load_dwordx4_off(12, 4, 32), &extra, 16 + k);
+            let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+            let want: Vec<u32> = (0..3).map(|i| vals[8 * i + k as usize]).collect();
+            assert_eq!(got, want, "s_buffer_load_dwordx8 dword {k}");
+        }
+        eprintln!("s_buffer_load_dwordx8: 8 dwords x {} cases read back", cases.len());
+    }
+
+    /// SMEM `s_buffer_load_dwordx16`: sixteen source words per case.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_buffer_load_dwordx16_reads_the_buffer() {
+        let vals = smem_words(32);
+        let cases: Vec<[u32; 4]> = (0..2u32).map(|i| [i, 0, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        for k in 0..16u8 {
+            let load = s_buffer_load_wide(12, 16, 12, 5);
+            let extra = [0x8F05_8600, load[0], load[1]]; // s_lshl s5,s0,6; s_buffer_load_dwordx16
+            let shader = smem_source_cs(&s_load_dwordx4_off(12, 4, 32), &extra, 16 + k);
+            let got = run_with_source(&host, &shader, &cases, None, &vals).expect("run");
+            let want: Vec<u32> = (0..2).map(|i| vals[16 * i + k as usize]).collect();
+            assert_eq!(got, want, "s_buffer_load_dwordx16 dword {k}");
+        }
+        eprintln!("s_buffer_load_dwordx16: 16 dwords x {} cases read back", cases.len());
     }
 }
