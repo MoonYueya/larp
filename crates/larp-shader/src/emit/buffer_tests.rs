@@ -2695,6 +2695,42 @@ mod gpu {
         eprintln!("s_movk_i32: immediates sign-extend");
     }
 
+    /// `s_nop` and `s_barrier` must not change a program's arithmetic result.
+    /// Inserted between an add and the move that stores it, the same cases
+    /// give the same dwords as the program without them (the barrier runs in
+    /// a wave of 32 threads, where it is a group barrier).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn noop_and_barrier_are_transparent() {
+        let vals = [
+            0x3FC00000u32, 0xBF800000, 0x00000000, 0x80000000, 0x7FC00000, 0xFFC00000,
+            0x7F800001, 0x00001C04, 0x00000001, 0xFFFFFFFF, 0x7F800000, 0x7F7FFFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0x3FC00000, 0, 0]).collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let base = build_cs_with(
+            &[0x8006_0100, 0x7E00_0206], // s_add_u32 s6, s0, s1; v_mov_b32 v0, s6
+            false,
+            [32, 1, 1],
+            false,
+            true,
+        );
+        let want = run(&host, &base, &cases, None).expect("baseline");
+        for (name, word) in [("s_nop", 0xBF80_0000u32), ("s_barrier", 0xBFA0_0000)] {
+            let shader = build_cs_with(
+                &[0x8006_0100, word, 0x7E00_0206],
+                false,
+                [32, 1, 1],
+                false,
+                true,
+            );
+            let got = run(&host, &shader, &cases, None).expect(name);
+            assert_eq!(got, want, "{name} changed the result");
+        }
+        eprintln!("s_nop/s_barrier: transparent over {} cases", cases.len());
+    }
+
     /// EXEC-masked compares (`v_cmpx_*`): the compare sets EXEC, then a
     /// guarded move writes the case's A only where the lane's bit is set;
     /// the store is masked the same way, so the target keeps zero otherwise.
