@@ -191,6 +191,56 @@ fn pick(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
+/// `LARP_AB_UPSCALER_FILE` (this A/B branch only): a text file holding
+/// `dlss` or `dlss-rr`, read every 250 ms so a run switches arms without
+/// restarting the title. Unset: no thread, and the binary behaves as one
+/// without this. The frame reset takes each change (the upscaler is taken
+/// there, and the title makes its context again).
+pub(crate) fn ab_watch() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let Some(path) = std::env::var_os("LARP_AB_UPSCALER_FILE").filter(|path| !path.is_empty()) else {
+        return;
+    };
+    if STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-ab-upscaler".into())
+        .spawn(move || {
+            let path = std::path::PathBuf::from(path);
+            let mut last: Option<u32> = None;
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && let Some((which, name)) = ab_target(text.trim())
+                {
+                    // Kept asked even if a menu or the environment changes
+                    // it: the file is the A/B controller while it is set.
+                    if ASKED_UPSCALER.load(Relaxed) != which {
+                        ask_upscaler(Some(which));
+                    }
+                    if last != Some(which) {
+                        last = Some(which);
+                        tracing::info!("ab: upscaler asked \"{name}\" (frame reset takes it)");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!("ab: the upscaler file watcher could not start");
+    }
+}
+
+/// `ab_watch`'s content: the upscaler and the name to log. Anything else,
+/// empty included, asks nothing.
+fn ab_target(text: &str) -> Option<(u32, &'static str)> {
+    match text {
+        "dlss" => Some((DLSS, "dlss")),
+        "dlss-rr" => Some((DLSS_RR, "dlss-rr")),
+        _ => None,
+    }
+}
+
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
@@ -996,6 +1046,8 @@ fn parse_rr_preset(value: &str) -> Option<u32> {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    // This A/B branch only: `LARP_AB_UPSCALER_FILE` switches arms in place.
+    ab_watch();
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
@@ -1359,6 +1411,11 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    // A context asking for ray reconstruction tries it again, even if an
+    // earlier one failed: the A/B toggle makes several in one run.
+    if upscaler == DLSS_RR {
+        rr_rearm();
+    }
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
@@ -2014,6 +2071,13 @@ fn rr_broke(why: &'static str) {
     }
 }
 
+/// A new context asks for ray reconstruction: a failure under an earlier
+/// one does not keep it from trying (an A/B run switches arms in place).
+fn rr_rearm() {
+    RR_BROKEN.store(false, Relaxed);
+    *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The G-buffer's guide targets and the title's camera (world to view, view
 /// to clip) for a `render`-sized dispatch, or why ray reconstruction cannot
 /// do it.
@@ -2051,7 +2115,7 @@ fn rr_guides(
 
 #[cfg(test)]
 mod tests {
-    use super::{DLSS, DLSS_RR, FSR, OWN, History, parse_negate_jitter, parse_preset, parse_rr_preset, pick};
+    use super::{DLSS, DLSS_RR, FSR, OWN, History, ab_target, parse_negate_jitter, parse_preset, parse_rr_preset, pick};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2108,6 +2172,15 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn the_ab_file_names_exactly_the_two_arms() {
+        assert_eq!(ab_target("dlss"), Some((DLSS, "dlss")));
+        assert_eq!(ab_target("dlss-rr"), Some((DLSS_RR, "dlss-rr")));
+        for other in ["", " ", "4", "off", "DLSS", "Dlss-RR", "dlss rr", "dlss-rr\n", "dlss\n"] {
+            assert_eq!(ab_target(other), None, "{other:?}");
+        }
     }
 
     #[test]
