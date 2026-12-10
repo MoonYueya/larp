@@ -11,6 +11,7 @@
 //! builds (`tracing::enabled!` for `TRACE` is checked only with the
 //! `diagnostics` feature).
 
+pub(crate) mod capture;
 mod events;
 mod format;
 mod wire;

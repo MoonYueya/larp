@@ -15206,6 +15206,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::pix::capture::probe_frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -15508,6 +15509,7 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            crate::pix::capture::probe_line();
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
