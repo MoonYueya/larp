@@ -2230,6 +2230,23 @@ mod gpu {
                 "v_add_nc_u16" => vec![0xD703_0000, 0x0002_0501],
                 "v_pk_min_f16" => vec![0xCC11_0000, 0x1802_0501],
                 "v_pk_max_f16" => vec![0xCC12_0000, 0x1802_0501],
+                "v_cvt_f32_ubyte3" => vec![0x7E00_2901],
+                "v_ashrrev_i32" => vec![0x3000_0501],
+                "s_lshl3_add_u32" => vec![0x9806_0100, 0x7E00_0206],
+                "v_max_f16" => vec![0x7200_0501],
+                "v_pack_b32_f16" => vec![0xD711_0000, 0x0002_0501],
+                "v_pk_lshlrev_b16" => vec![0xCC04_0000, 0x1802_0501],
+                "v_pk_lshrrev_b16" => vec![0xCC05_0000, 0x1802_0501],
+                "v_sqrt_f16" => vec![0x7E00_AB01],
+                "v_cvt_u16_f16" => vec![0x7E00_A501],
+                "v_swap_b32" => vec![0x7E00_CB01],
+                "v_med3_u32" => vec![0xD559_0000, 0x040E_0501],
+                "v_max3_u32" => vec![0xD556_0000, 0x040E_0501],
+                "v_pk_fma_f16" => vec![0xCC0E_4000, 0x1C0E_0501],
+                "v_cubeid_f32" => vec![0xD544_0000, 0x040E_0501],
+                "v_cubesc_f32" => vec![0xD545_0000, 0x040E_0501],
+                "v_cubetc_f32" => vec![0xD546_0000, 0x040E_0501],
+                "v_cubema_f32" => vec![0xD547_0000, 0x040E_0501],
                 _ => continue,
             };
             let shader = build_valu_cs(&words);
@@ -2237,8 +2254,16 @@ mod gpu {
             let ks = &keys[op];
             // Packed 16-bit results carry two NaNs: compare each half.
             let pk = op.starts_with("v_pk_");
-            let f16_op =
-                pk || matches!(op.as_str(), "v_mul_f16" | "v_sub_f16");
+            let f16_op = pk
+                || matches!(
+                    op.as_str(),
+                    "v_mul_f16"
+                        | "v_sub_f16"
+                        | "v_max_f16"
+                        | "v_sqrt_f16"
+                        | "v_pack_b32_f16"
+                        | "v_pk_fma_f16"
+                );
             let nan16 = |x: u32| (x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0;
             let half_ok = |g: u32, w: u32| {
                 ((g & 0xFFFF) == (w & 0xFFFF) || (nan16(g & 0xFFFF) && nan16(w & 0xFFFF)))
@@ -2683,6 +2708,7 @@ mod gpu {
             let op_num = match op.as_str() {
                 "s_cmpk_eq_i32" => 0x003u32,
                 "s_cmpk_eq_u32" => 0x009,
+                "s_cmpk_gt_u32" => 0x00B,
                 other => panic!("unknown SOPK compare {other}"),
             };
             let word = 0xB000_0000 | op_num << 23 | 6 << 16 | (imm & 0xFFFF);
@@ -3233,6 +3259,13 @@ mod gpu {
     #[test]
     fn ds_or_u32_updates_the_value() {
         ds_update_matches(|a, b| a | b, 0xD828_0000, "ds_or_u32");
+    }
+
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_max_and_u32_update_the_value() {
+        ds_update_matches(|a, b| a.max(b), 0xD820_0000, "ds_max_u32");
+        ds_update_matches(|a, b| a & b, 0xD824_0000, "ds_and_b32");
     }
 
     /// `ds_write2_b32` at offsets 0/4, then `ds_read2_b32` with the same
