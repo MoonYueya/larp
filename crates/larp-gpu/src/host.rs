@@ -8439,9 +8439,15 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
+            let ahead = crate::perf_flags::opt_copy_on_graphics();
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
+                // Ahead on the graphics queue, the tile mappings just sent there
+                // run before these copies in that queue's order; no copy-queue
+                // fence to put behind the tiles.
+                if !ahead {
+                    self.copies_behind_tiles();
+                }
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -8476,7 +8482,11 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            if ahead {
+                self.copy_send_refs_ahead(number, &copies);
+            } else {
+                self.copy_send_refs(number, &copies);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8695,6 +8705,24 @@ impl Host {
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        self.copy_send_refs_where(number, copies, false)
+    }
+
+    /// The batched copy uploads on the graphics queue, ahead of the
+    /// submission's lists ([`crate::perf_flags::opt_copy_on_graphics`]): the
+    /// graphics queue goes behind any live compute flight first (as a send of
+    /// the layer's does), then runs one direct list of the copies, so the
+    /// lists after it read them in the same queue's order and nothing waits on
+    /// the copy queue's fence.
+    pub(crate) fn copy_send_refs_ahead(&self, number: u64, copies: &[CopyRef<'_>]) {
+        if copies.is_empty() {
+            return;
+        }
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        self.copy_send_refs_where(number, copies, true)
+    }
+
+    fn copy_send_refs_where(&self, number: u64, copies: &[CopyRef<'_>], ahead: bool) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -8721,8 +8749,9 @@ impl Host {
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
-                fail(format_args!("no list for the copy queue"));
+            let made = if ahead { self.small_list() } else { self.copy_list() };
+            let Some((lease, list)) = made else {
+                fail(format_args!("no list for the copies"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                 let global = D3D12_GLOBAL_BARRIER {
@@ -8749,30 +8778,43 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if ahead {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        } else {
+                            self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })
                 };
                 if let Err(e) = sent {
-                    fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                    fail(format_args!("copies could not be sent ({e})"));
                 }
-                keep_copy(number, (lease, list));
+                if ahead {
+                    keep_small(number, (lease, list), Vec::new());
+                } else {
+                    keep_copy(number, (lease, list));
+                }
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-                copy_busy_sent();
+                if ahead {
+                    self.card_sent(crate::queues::GRAPHICS);
+                } else {
+                    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                    copy_busy_sent();
+                }
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
-                fail(format_args!("no list for the copy queue"));
+            let made = first_list.take().or_else(|| if ahead { self.small_list() } else { self.copy_list() });
+            let Some((lease, list)) = made else {
+                fail(format_args!("no list for the copies"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
             // SAFETY: the list's last submission finished; live buffers (the
@@ -8781,22 +8823,34 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if ahead {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    } else {
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })
             };
             if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                fail(format_args!("copies could not be sent ({e})"));
             }
-            keep_copy(number, (lease, list));
+            if ahead {
+                keep_small(number, (lease, list), Vec::new());
+            } else {
+                keep_copy(number, (lease, list));
+            }
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-            copy_busy_sent();
+            if ahead {
+                self.card_sent(crate::queues::GRAPHICS);
+            } else {
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                copy_busy_sent();
+            }
         }
     }
 
@@ -11443,6 +11497,11 @@ impl Host {
                 }
             });
         }
+        // The position copies' sources now have a write-watch answer for this
+        // submission's asking: diagnose whether a memo could skip them
+        // (diagnostics; never changes what is copied).
+        #[cfg(feature = "diagnostics")]
+        crate::rt::measure_pending();
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run

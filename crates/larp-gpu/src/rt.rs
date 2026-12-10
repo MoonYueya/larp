@@ -513,7 +513,33 @@ const X_WITH: usize = 7;
 const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
-static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Diagnostics: what a memo of the copies would skip. The dispatches of
+/// [`write_copies`] counted by their output (destination range and triangle run); those whose
+/// key repeats the last one at that output; of those, how many had the same source bytes (the
+/// write watch saw no write to the vertex/index ranges since, and the transform's bytes read
+/// the same at the call) and so would have been skipped; those whose key repeated but whose
+/// source could not be checked (the memory is guarded, not write-watched); and the bytes
+/// written.
+#[cfg(feature = "diagnostics")]
+const X_COPY_DISPATCHES: usize = 10;
+#[cfg(feature = "diagnostics")]
+const X_COPY_KEY_REPEATS: usize = 11;
+#[cfg(feature = "diagnostics")]
+const X_COPY_UNCHANGED: usize = 12;
+#[cfg(feature = "diagnostics")]
+const X_COPY_GEN_UNKNOWN: usize = 13;
+#[cfg(feature = "diagnostics")]
+const X_COPY_BYTES: usize = 14;
+/// Diagnostics: [`write_copies`] calls (a bottom level's copy) a frame; of those, how many could
+/// be skipped whole (every geometry's key and source bytes unchanged since the last copy at the
+/// same range) and the triangles they would have written.
+#[cfg(feature = "diagnostics")]
+const X_COPY_CALLS: usize = 15;
+#[cfg(feature = "diagnostics")]
+const X_COPY_CALLS_REUSABLE: usize = 16;
+#[cfg(feature = "diagnostics")]
+const X_COPY_CALL_TRIANGLES_REUSABLE: usize = 17;
+static POS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
@@ -3708,6 +3734,184 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
+/// The last copy seen at each output — a destination range's triangle run
+/// (`dest_at`, `first`) — to measure how many of [`write_copies`]'s dispatches a memo could
+/// skip. `key` is everything the copy's output depends on but the source bytes' content: the
+/// output's place, the geometry (its source addresses, counts, stride, formats) and the
+/// transform's bytes. `gen` is a hash of the write watch's journal for the source vertex and
+/// index ranges, `None` where that memory is not write-watched (guarded, the GPU's own).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, PartialEq)]
+struct CopyKey {
+    dest_at: u64,
+    first: u32,
+    triangles: u32,
+    vb: u64,
+    ib: u64,
+    vertices: u32,
+    stride: u64,
+    vertex_format: u32,
+    index_format: u32,
+    transform: Option<[u32; 12]>,
+}
+
+#[cfg(feature = "diagnostics")]
+type LastCopies = std::collections::HashMap<(usize, u32), (CopyKey, Option<u64>)>;
+
+#[cfg(feature = "diagnostics")]
+static LAST_COPIES: Mutex<Option<LastCopies>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn last_copies() -> std::sync::MutexGuard<'static, Option<LastCopies>> {
+    LAST_COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A hash of the pages the write watch's journal holds written for each part of `[at, at + len)`,
+/// `None` where a part's memory is not write-watched. Two calls that answer the same value saw
+/// no page of those ranges written in between.
+#[cfg(feature = "diagnostics")]
+fn source_generation(parts: &[(u64, u64)]) -> Option<u64> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut known = false;
+    for &(at, len) in parts {
+        if len == 0 {
+            continue;
+        }
+        let (_, written) = crate::watch::asked(at as usize, (at + len) as usize)?;
+        known = true;
+        for (page, ask) in written {
+            for v in [page as u64, ask] {
+                h ^= v;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    known.then_some(h)
+}
+
+/// A copy [`write_copies`] recorded (diagnostics): its key and the source ranges, kept until the
+/// submission's write-watch asking can answer whether those bytes changed.
+#[cfg(feature = "diagnostics")]
+struct PendingCopy {
+    call: u64,
+    range_ptr: usize,
+    first: u32,
+    triangles: u32,
+    key: CopyKey,
+    parts: Vec<(u64, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+static PENDING: Mutex<Option<Vec<PendingCopy>>> = Mutex::new(None);
+/// The id of the last [`write_copies`] call counted (diagnostics), to group its dispatches.
+#[cfg(feature = "diagnostics")]
+static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn next_call() -> u64 {
+    NEXT_CALL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Records one dispatch of [`write_copies`] (diagnostics) to judge, after the submission's
+/// write-watch asking, whether a memo could skip it. The asking is what gives
+/// [`crate::watch::asked`] an answer for the source ranges: judged here, at recording, its
+/// journal holds no `ahead` set and would say the source cannot be checked.
+#[cfg(feature = "diagnostics")]
+fn note_copy(job: &Job, g: usize, call: u64, range_ptr: usize, first: u32, triangles: u32) {
+    if triangles == 0 {
+        return;
+    }
+    let Some(src) = job.sources.get(g).copied() else { return };
+    let stride = src.stride & 0x7fff;
+    let vbytes = if src.vertices == 0 {
+        0
+    } else {
+        u64::from(src.vertices - 1) * stride + vertex_bytes(src.vertex_format)
+    };
+    let (vat, vlen) = if src.vertex_format == 16 {
+        (src.vertices_at.saturating_sub(HEADER), HEADER + vbytes)
+    } else {
+        (src.vertices_at, vbytes)
+    };
+    let ilen = match src.index_format {
+        57 => u64::from(src.indices) * 2,
+        42 => u64::from(src.indices) * 4,
+        53 => crate::bvh::packed_indices(src.indices_at),
+        _ => 0,
+    };
+    let transform = job.transforms.iter().find(|t| t.0 == g).map(|t| t.2);
+    let mut parts: Vec<(u64, u64)> = Vec::with_capacity(2);
+    if vlen > 0 {
+        parts.push((vat, vlen));
+    }
+    if ilen > 0 {
+        parts.push((src.indices_at, ilen));
+    }
+    let key = CopyKey {
+        dest_at: range_ptr as u64,
+        first,
+        triangles,
+        vb: src.vertices_at,
+        ib: src.indices_at,
+        vertices: src.vertices,
+        stride,
+        vertex_format: src.vertex_format,
+        index_format: src.index_format,
+        transform,
+    };
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.get_or_insert_with(Vec::new).push(PendingCopy { call, range_ptr, first, triangles, key, parts });
+}
+
+/// After a submission's write-watch asking (diagnostics): each copy [`write_copies`] recorded
+/// since the last call is compared with the last copy at its range and run. Counts, per call,
+/// whether every dispatch is provably identical (the memo could skip the call whole) and the
+/// triangles it carries.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn measure_pending() {
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(pending) = pending else { return };
+    if pending.is_empty() {
+        return;
+    }
+    let mut calls: std::collections::HashMap<u64, (bool, u64)> = std::collections::HashMap::new();
+    let mut guard = last_copies();
+    let m = guard.get_or_insert_with(std::collections::HashMap::new);
+    for p in pending {
+        let gen_now = source_generation(&p.parts);
+        let mut identical = false;
+        if let Some((last, last_gen)) = m.get(&(p.range_ptr, p.first))
+            && *last == p.key
+        {
+            POS[X_COPY_KEY_REPEATS].fetch_add(1, Ordering::Relaxed);
+            match (last_gen, gen_now) {
+                (Some(a), Some(b)) if *a == b => {
+                    POS[X_COPY_UNCHANGED].fetch_add(1, Ordering::Relaxed);
+                    identical = true;
+                }
+                (None, _) | (_, None) => {
+                    POS[X_COPY_GEN_UNKNOWN].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        m.insert((p.range_ptr, p.first), (p.key, gen_now));
+        POS[X_COPY_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+        POS[X_COPY_BYTES].fetch_add(u64::from(p.triangles) * 36, Ordering::Relaxed);
+        let e = calls.entry(p.call).or_insert((true, 0));
+        if !identical {
+            e.0 = false;
+        }
+        e.1 += u64::from(p.triangles);
+    }
+    for (_, (all, tris)) in calls {
+        if all {
+            POS[X_COPY_CALLS_REUSABLE].fetch_add(1, Ordering::Relaxed);
+            POS[X_COPY_CALL_TRIANGLES_REUSABLE].fetch_add(tris, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
@@ -3719,6 +3923,10 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        let range_ptr = std::sync::Arc::as_ptr(range) as usize;
+        #[cfg(feature = "diagnostics")]
+        let call = next_call();
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
             let triangles = triangles_of(d);
@@ -3735,6 +3943,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+            #[cfg(feature = "diagnostics")]
+            note_copy(job, g, call, range_ptr, first, triangles);
             let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
@@ -3766,6 +3976,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             }
             first += triangles;
         }
+        #[cfg(feature = "diagnostics")]
+        POS[X_COPY_CALLS].fetch_add(1, Ordering::Relaxed);
         l.hold(Box::new(range.clone()));
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
@@ -4864,6 +5076,26 @@ fn positions_report(frames: f64, delta: &[u32]) {
         f64::from(d(12)) / frames,
         f64::from(d(13)) / frames,
     );
+    let pct = |a: f64, b: f64| if b > 0.0 { 100.0 * a / b } else { 0.0 };
+    let (dispatches, repeats, unchanged, unchecked) =
+        (per(X_COPY_DISPATCHES), per(X_COPY_KEY_REPEATS), per(X_COPY_UNCHANGED), per(X_COPY_GEN_UNKNOWN));
+    let (calls, whole) = (per(X_COPY_CALLS), per(X_COPY_CALLS_REUSABLE));
+    let tris = x[X_TRIANGLES] as f64;
+    let skippable_tris = x[X_COPY_CALL_TRIANGLES_REUSABLE] as f64;
+    tracing::debug!(
+        "  host ray tracing, position copies (memo estimate): {calls:.2} calls a frame (a bottom \
+         level's copy; matches the card's per-pass count), of them {whole:.2} could be skipped whole \
+         ({:.0}%), carrying {:.0}% of copied triangles; {dispatches:.2} dispatches a frame, {repeats:.2} \
+         repeat their key ({:.0}%), {unchanged:.2} with the same source bytes ({:.0}% of all), \
+         {unchecked:.2} unchecked (the asking did not cover their source); {:.1} MB written a frame",
+        pct(whole, calls),
+        pct(skippable_tris, tris),
+        pct(repeats, dispatches),
+        pct(unchanged, dispatches),
+        x[X_COPY_BYTES] as f64 / frames / (1 << 20) as f64,
+    );
+    // (a report starts the memo's estimate afresh, which also bounds the map)
+    *last_copies() = None;
 }
 
 /// Counter values at the last report: the sites' cells, instance misses.
