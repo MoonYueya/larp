@@ -2118,6 +2118,7 @@ mod gpu {
                 "s_bfm_b32" => vec![0x9206_0100, 0x7E00_0206],
                 "s_bcnt1_i32_b32" => vec![0xBE86_0F00, 0x7E00_0206],
                 "s_ff1_i32_b32" => vec![0xBE86_1300, 0x7E00_0206],
+                "s_pack_ll_b32_b16" => vec![0x9906_0100, 0x7E00_0206],
                 "s_sub_i32" => vec![0x8186_0100, 0x7E00_0206],
                 "s_mul_hi_u32" => vec![0x9A86_0100, 0x7E00_0206],
                 "s_cmp_eq_i32" => vec![0xBF00_0100, 0x8506_8081, 0x7E00_0206],
@@ -2223,6 +2224,7 @@ mod gpu {
                 "s_andn2_b64" => (vec![0x8A86_0200], true),
                 "s_orn2_b64" => (vec![0x8B86_0200], true),
                 "s_lshl_b64" => (vec![0x8F86_0200], true),
+                "s_bfm_b64" => (vec![0x9286_0302], true),
                 "s_bcnt1_i32_b64" => (vec![0xBE86_1000], false),
                 "s_ff1_i32_b64" => (vec![0xBE86_1400], false),
                 other => panic!("unknown 64-bit op {other}"),
@@ -2729,6 +2731,69 @@ mod gpu {
             assert_eq!(got, want, "{name} changed the result");
         }
         eprintln!("s_nop/s_barrier: transparent over {} cases", cases.len());
+    }
+
+    /// The approximation instructions against the exact real result, within
+    /// a ULP bound: AMD defines these by their error, not bit-exactly, so the
+    /// harness compares the host's result with the correctly rounded value.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn math_batch_approximates() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        // Ordered comparison of floats by their bits.
+        let key = |x: u32| if x & 0x8000_0000 != 0 { !x } else { x | 0x8000_0000 };
+        let f = |x: f32| x.to_bits();
+        let cases: Vec<f32> = vec![
+            0.5, 2.0, 3.0, 7.0, 1.0e-3, 1.0e3, -0.5, -3.0, 12345.0, 0.0001, 1.5, 999.99,
+        ];
+        let exp_cases: Vec<f32> = vec![
+            -20.0, -10.0, -3.0, -1.0, 0.0, 0.5, 1.0, 2.0, 3.5, 10.0, 20.0, 0.25,
+        ];
+        let trig_cases: Vec<f32> = vec![
+            0.123, 0.37, 0.61, 0.89, 2.13, -0.27, -0.83, 3.71, 7.31, 100.7, 0.05, -0.42,
+        ];
+        // (opcode, name, inputs, exact function, ULP bound)
+        let ops: Vec<(u16, &str, Vec<f32>, fn(f32) -> f64, u32)> = vec![
+            (0x02A, "v_rcp_f32", cases.clone(), |x| 1.0 / x as f64, 2),
+            (
+                0x02E,
+                "v_rsq_f32",
+                cases.iter().copied().filter(|&x| x > 0.0).collect(),
+                |x| 1.0 / (x as f64).sqrt(),
+                2,
+            ),
+            (0x025, "v_exp_f32", exp_cases.clone(), |x| (2.0f64).powf(x as f64), 2),
+            (
+                0x027,
+                "v_log_f32",
+                cases.iter().copied().filter(|&x| x > 0.0).collect(),
+                |x| (x as f64).log2(),
+                2,
+            ),
+            // The host's sin/cos take the revolution scaled by 2π in f32,
+            // which alone costs a few ULP; the bound is a sanity check, not
+            // bit-exactness (the hardware's own polynomial is an approximation).
+            (0x035, "v_sin_f32", trig_cases.clone(), |x| (std::f64::consts::TAU * x as f64).sin(), 16),
+            (0x036, "v_cos_f32", trig_cases, |x| (std::f64::consts::TAU * x as f64).cos(), 16),
+        ];
+        for (opcode, name, values, exact, bound) in ops {
+            let shader = build_valu_cs(&[vop1(opcode, 0, sgpr(0))]);
+            let cases: Vec<[u32; 4]> = values.iter().map(|&x| [f(x), 0, 0, 0]).collect();
+            let got = run(&host, &shader, &cases, None).expect(name);
+            let mut worst = 0u32;
+            let mut bad = Vec::new();
+            for (i, &x) in values.iter().enumerate() {
+                let want = exact(x) as f32;
+                let d = key(got[i]).abs_diff(key(want.to_bits()));
+                worst = worst.max(d);
+                if d > bound {
+                    bad.push(format!("{name}({x}) = {:08x}, want {:08x} ({d} ulp)", got[i], want.to_bits()));
+                }
+            }
+            eprintln!("{name}: worst {worst} ulp (bound {bound})");
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
     }
 
     /// EXEC-masked compares (`v_cmpx_*`): the compare sets EXEC, then a
