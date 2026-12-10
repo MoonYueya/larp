@@ -7862,6 +7862,13 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
+        if name == "s_bitreplicate_b64_b32" {
+            let a = src32(self, 0)?;
+            let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
+            self.set(lo, Val::I32(a));
+            self.set(hi, Val::I32(a));
+            return Ok(());
+        }
         let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
@@ -8016,6 +8023,26 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
+                "s_flbit_i32_b64" => {
+                    // The pair's first bit from the top: the high dword's, else
+                    // 32 plus the low dword's, -1 for zero.
+                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                    let f = |l: &mut Self, x| {
+                        l.s.op(c, "unaryBits.i32", Attr::ReadNone, l.s.t.i32, 33, &[x])
+                    };
+                    let fb = f(self, b);
+                    let fa = f(self, a);
+                    let k32 = self.s.m.i32(32);
+                    let fa = self.s.m.bin(c, Bin::Add, fa, k32);
+                    let z = self.s.m.i32(0);
+                    let bnz = self.s.m.cmp(c, pred::NE, b, z);
+                    let anz = self.s.m.cmp(c, pred::NE, a, z);
+                    let none = self.s.m.i32(u32::MAX);
+                    let low = self.s.m.select(c, anz, fa, none);
+                    let r = self.s.m.select(c, bnz, fb, low);
+                    self.set(lo, Val::I32(r));
+                    Ok(())
+                }
                 _ => Err(name),
             };
         }
@@ -8024,6 +8051,13 @@ impl<'a> Lower<'a> {
         let (r, carry): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
+            "s_cmovk_i32" => {
+                let cond = self.scc_in(inst)?;
+                let imm = sext16(self);
+                let d = dst.as_ref().ok_or("a missing operand")?;
+                let old = self.operand(inst, d)?;
+                (self.s.m.select(c, cond, imm, old), None)
+            }
             "s_cselect_b32" => {
                 let cond = self.scc_in(inst)?;
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -10984,6 +11018,51 @@ impl<'a> Lower<'a> {
                 let x = self.s.m.bin(c, Bin::Or, old, h);
                 self.write(inst, Reg::V(reg), x, guard);
                 Ok(())
+            }
+            "v_cvt_pk_u16_u32" => {
+                // Each source saturated to 16 bits unsigned, low half first.
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let lim = self.s.m.i32(0xFFFF);
+                let sat = |l: &mut Self, x| {
+                    let big = l.s.m.cmp(c, pred::IULT, lim, x);
+                    l.s.m.select(c, big, lim, x)
+                };
+                let lo = sat(self, a);
+                let hi = sat(self, b);
+                let sh = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
+                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                int(self, r)
+            }
+            "v_cvt_pknorm_i16_f32" => {
+                // SNORM16: clamp to [-1, 1] (NaN as 0), scale by 32767,
+                // rounded away from zero, in each half.
+                let vals = [f(self, 0)?, f(self, 1)?];
+                let mut halves = [self.s.m.i32(0); 2];
+                for (k, &a) in vals.iter().enumerate() {
+                    let one = self.s.m.f32(0x3F80_0000);
+                    let mone = self.s.m.f32(0xBF80_0000);
+                    let mut x = self.binary(35, a, mone); // max
+                    x = self.binary(36, x, one); // min
+                    let z = self.s.m.f32(0);
+                    let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                    x = self.s.m.select(c, nan, z, x);
+                    let scale = self.s.m.f32(0x46FF_FE00); // 32767.0f
+                    x = self.s.m.bin(c, Bin::Mul, x, scale);
+                    let half = self.s.m.f32(0x3F00_0000);
+                    let mhalf = self.s.m.f32(0xBF00_0000);
+                    let nonneg = self.s.m.cmp(c, pred::OGE, x, z);
+                    let adj = self.s.m.select(c, nonneg, half, mhalf);
+                    x = self.s.m.bin(c, Bin::Add, x, adj);
+                    x = self.unary(29, x); // round toward zero
+                    let r = self.s.m.cast(c, Cast::FpToSi, x, self.s.t.i32);
+                    let m = self.s.m.i32(0xFFFF);
+                    halves[k] = self.s.m.bin(c, Bin::And, r, m);
+                }
+                let sh = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], sh);
+                let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+                int(self, r)
             }
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);

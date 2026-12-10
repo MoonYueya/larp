@@ -3303,6 +3303,147 @@ mod gpu {
         eprintln!("s_andn2_wrexec_b64: full mask empties EXEC");
     }
 
+    /// `s_flbit_i32_b64`, `s_cmovk_i32` and `s_bitreplicate_b64_b32` against
+    /// their models: the first set bit from the top of the pair (-1 for
+    /// zero), the immediate conditional on SCC, and the source word in both
+    /// dwords of the pair.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn scalar_b64_and_immediate_ops_match_their_models() {
+        let cases: Vec<[u32; 4]> = [
+            (0u32, 0u32, 0x1234_5678u32, 0),
+            (0, 1, 0xFFFF_FFFF, 0),
+            (1, 0, 0x8000_0000, 0),
+            (0x8000_0000, 0x8000_0000, 0x0000_0001, 0),
+            (0xFFFF_FFFF, 0x7FFF_FFFF, 0xAAAA_AAAA, 0),
+            (0x0000_1000, 0, 0x5555_5555, 0),
+            (0, 0x4000_0000, 0, 0),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let run_of = |body: Vec<u32>| {
+            run(&host, &build_cs_with(&body, false, [1, 1, 1], false, true), &cases, None)
+                .expect("run")
+        };
+
+        // s_flbit_i32_b64 s6, s[0:1]; v_mov v0, s6
+        let got = run_of(vec![0xBE86_1600, 0x7E00_0206]);
+        for (i, &c) in cases.iter().enumerate() {
+            let x = u64::from(c[0]) | u64::from(c[1]) << 32;
+            let want = if x == 0 { u32::MAX } else { x.leading_zeros() };
+            assert_eq!(got[i], want, "s_flbit_i32_b64 case {i}: {x:#018x}");
+        }
+
+        // s_mov s6, 33; s_cmp_eq_i32 s0, s1; s_cmovk_i32 s6, -100; v_mov v0, s6
+        let got = run_of(vec![0xBE86_03A1, 0xBF00_0100, 0xB106_FF9C, 0x7E00_0206]);
+        for (i, &c) in cases.iter().enumerate() {
+            let want = if c[0] == c[1] { 0xFFFF_FF9C } else { 33 };
+            assert_eq!(got[i], want, "s_cmovk_i32 case {i}");
+        }
+
+        // s_bitreplicate_b64_b32 s[6:7], s2; v_mov v0, s6 (then s7)
+        let low = run_of(vec![0xBE86_3B02, 0x7E00_0206]);
+        let high = run_of(vec![0xBE86_3B02, 0x7E00_0207]);
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(low[i], c[2], "s_bitreplicate low case {i}");
+            assert_eq!(high[i], c[2], "s_bitreplicate high case {i}");
+        }
+        eprintln!("flbit_b64/cmovk/bitreplicate: {} cases", cases.len());
+    }
+
+    /// `v_cvt_pk_u16_u32` (saturate each source to 16 bits, pack) and
+    /// `v_cvt_pknorm_i16_f32` (the vendor recompiler's model: clamp to
+    /// [-1, 1], NaN as 0, times 32767, rounded, two's complement) against
+    /// that model.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_cvt_pk_conversions_match_their_models() {
+        let vals = [
+            0x0000_0000u32, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x3F00_0000,
+            0xBF00_0000, 0x4000_0000, 0xC000_0000, 0x7FC0_0000, 0x7F80_0000,
+            0xFF80_0000, 0x7F7F_FFFF, 0x0000_0001, 0x3E80_0000, 0x3F7F_FFFF,
+            0xBF7F_FFFF,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let run_of = |word0: u32| {
+            let body = vec![
+                vop1(0x001, 1, sgpr(0)),
+                vop1(0x001, 2, sgpr(1)),
+                word0, // v_cvt_pk_* v0, v1, v2
+                0x0002_0501,
+            ];
+            run(&host, &build_cs_with(&body, false, [1, 1, 1], false, true), &cases, None)
+                .expect("run")
+        };
+        let snorm = |f: u32| -> u32 {
+            let x = f32::from_bits(f);
+            let y = if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) };
+            ((y * 32767.0).round() as i32 as u32) & 0xFFFF
+        };
+        let u16s = run_of(0xD76A_0000);
+        let norms = run_of(0xD768_0000);
+        for (i, &c) in cases.iter().enumerate() {
+            let want = c[0].min(0xFFFF) | c[1].min(0xFFFF) << 16;
+            assert_eq!(u16s[i], want, "v_cvt_pk_u16_u32 case {i}: {c:08x?}");
+            let want = snorm(c[0]) | snorm(c[1]) << 16;
+            assert_eq!(norms[i], want, "v_cvt_pknorm_i16_f32 case {i}: {c:08x?}");
+        }
+        eprintln!("v_cvt_pk conversions: {} cases", cases.len());
+    }
+
+    /// `v_cmpx_ne_i64` (a VOPC-encoded 64-bit compare in the corpus):
+    /// EXEC keeps the lanes whose scalar pair differs from the vector pair.
+    /// The program's sentinel stays 9 when the compare empties EXEC.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn v_cmpx_ne_i64_compares_the_pairs() {
+        let cases: Vec<[u32; 4]> = [
+            (0u32, 0u32, 0u32, 0u32),
+            (0, 0, 1, 0),
+            (1, 1, 1, 1),
+            (0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0),
+            (0, 0, 0, 1),
+            (0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            (0x8000_0000, 0x7FFF_FFFF, 0x8000_0000, 0x7FFF_FFFF),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut body = vec![
+            0xBE86_0389u32, // s_mov_b32 s6, 9 (sentinel)
+            0x7E00_0206,    // v_mov_b32 v0, s6
+        ];
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        body.extend_from_slice(&[
+            0xBE8C_0300, // s_mov_b32 s12, s0
+            0xBE8D_0301, // s_mov_b32 s13, s1
+            vop1(0x001, 4, sgpr(2)), // v4 = c
+            vop1(0x001, 5, sgpr(3)), // v5 = d
+            0x7D6A_080C, // v_cmpx_ne_i64 s[12:13], v[4:5]
+            s_cbranch_execz(4),
+            0xBE86_0381, // s_mov_b32 s6, 1
+            0x7E00_0206, // v_mov_b32 v0, s6
+        ]);
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        let got = run(&host, &build_cs_with(&body, false, [1, 1, 1], false, true), &cases, None)
+            .expect("run");
+        for (i, &c) in cases.iter().enumerate() {
+            let a = u64::from(c[0]) | u64::from(c[1]) << 32;
+            let b = u64::from(c[2]) | u64::from(c[3]) << 32;
+            let want = if a != b { 1 } else { 9 };
+            assert_eq!(got[i], want, "v_cmpx_ne_i64 case {i}: {a:#x} vs {b:#x}");
+        }
+        eprintln!("v_cmpx_ne_i64: {} cases", cases.len());
+    }
+
     /// LDS round trip: `ds_write_b32` stores the case's word at LDS[0] and
     /// `ds_read_b32` reads it back (one thread, same address).
     #[cfg(feature = "difftest")]
@@ -3465,6 +3606,128 @@ mod gpu {
             assert_eq!(out[1][i], c[1], "write2/read2 second word, case {i}");
         }
         eprintln!("ds_write2/read2_b32: {} cases", cases.len());
+    }
+
+    /// A compute program with the case words in v1..v4 and the target UAV in
+    /// s8, whose `body` runs at LDS address 0.
+    #[cfg(feature = "difftest")]
+    fn ds_program(body: Vec<u32>, vgprs: u16) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.extend(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        build_cs_parts(
+            words,
+            vgprs,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Uav, 0, 4)],
+            StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+        )
+    }
+
+    /// `ds_read_b64` returns the two words `ds_write2_b32` put at 0 and 4.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_read_b64_returns_the_pair() {
+        let cases: Vec<[u32; 4]> = [
+            (0x1111_1111u32, 0x2222_2222u32, 0, 0),
+            (0xDEAD_BEEF, 0xCAFE_BABE, 0, 0),
+            (0, 0xFFFF_FFFF, 0, 0),
+            (0x8000_0000, 0x0000_0001, 0, 0),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut out = Vec::new();
+        for high in [false, true] {
+            let mut body = vec![
+                vop1(0x001, 0, 0x80), // v0 = 0 (address)
+                0xD838_0100,          // ds_write2_b32 v0, v1, v2 (dwords 0, 1)
+                0x0002_0100,
+                0xD9D8_0000, // ds_read_b64 v[0:1], v0
+                0x0000_0000,
+            ];
+            if high {
+                body.push(vop1(0x001, 0, 0x101)); // v0 = v1
+            }
+            out.push(run(&host, &ds_program(body, 8), &cases, None).expect("run"));
+        }
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(out[0][i], c[0], "ds_read_b64 low, case {i}");
+            assert_eq!(out[1][i], c[1], "ds_read_b64 high, case {i}");
+        }
+        eprintln!("ds_read_b64: {} cases", cases.len());
+    }
+
+    /// `ds_write_b96` stores v1..v3 at byte offsets 0, 4 and 8.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_write_b96_stores_three_words() {
+        let cases: Vec<[u32; 4]> = [
+            (0x1111_1111u32, 0x2222_2222u32, 0x3333_3333u32, 0),
+            (0xDEAD_BEEF, 0xCAFE_BABE, 0x0BAD_F00D, 0),
+            (0, 0xFFFF_FFFF, 0x8000_0000, 0),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut out = Vec::new();
+        for offset in [0u32, 4, 8] {
+            let body = vec![
+                vop1(0x001, 0, 0x80), // v0 = 0 (address)
+                0xDB78_0000,          // ds_write_b96 v0, v[1:3]
+                0x0000_0100,
+                0xD8D8_0000 | offset, // ds_read_b32 v0, v0
+                0x0000_0000,
+            ];
+            out.push(run(&host, &ds_program(body, 8), &cases, None).expect("run"));
+        }
+        for (i, &c) in cases.iter().enumerate() {
+            for (k, &o) in [0u32, 4, 8].iter().enumerate() {
+                assert_eq!(out[k][i], c[k], "ds_write_b96 word {k}, case {i}, offset {o}");
+            }
+        }
+        eprintln!("ds_write_b96: {} cases", cases.len());
+    }
+
+    /// `ds_write2st64_b32` scales its second offset by 256 bytes: v1 lands at
+    /// 0 and v2 at 256.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn ds_write2st64_b32_scales_the_second_offset() {
+        let cases: Vec<[u32; 4]> = [
+            (0x1111_1111u32, 0x2222_2222u32, 0, 0),
+            (0xDEAD_BEEF, 0xCAFE_BABE, 0, 0),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut out = Vec::new();
+        for (read, pick) in [(0u32, 0usize), (0x100, 1)] {
+            let body = vec![
+                vop1(0x001, 0, 0x80), // v0 = 0 (address)
+                0xD83C_0100,          // ds_write2st64_b32 v0, v1, v2 (0, 1*256)
+                0x0002_0100,
+                0xD8D8_0000 | read, // ds_read_b32 v0, v0
+                0x0000_0000,
+            ];
+            out.push((pick, run(&host, &ds_program(body, 8), &cases, None).expect("run")));
+        }
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(out[0].1[i], c[0], "ds_write2st64 first word, case {i}");
+            assert_eq!(out[1].1[i], c[1], "ds_write2st64 second word, case {i}");
+        }
+        eprintln!("ds_write2st64_b32: {} cases", cases.len());
     }
 
     /// `buffer_atomic_add` on the output UAV: the program stores A at element
@@ -3798,6 +4061,74 @@ mod gpu {
             assert_eq!(got[0], data[k], "buffer_store_format_xyzw channel {k}: {:#010x}", got[0]);
         }
         eprintln!("buffer_store_format_xyzw of a typed view: four channels");
+    }
+
+    /// `buffer_store_format_xy` of the same typed view: only the first two
+    /// channels are written, the element's other two keep their data.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_store_format_xy_writes_two_channels() {
+        let data = [0x3F80_0000u32, 0x4040_0000, 0xC020_0000, 0x3DCC_CCCD];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let slot = 1u32;
+        for k in 0..2 {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)]; // element 0
+            body.extend_from_slice(&s_load_dwordx4_off(12, 6, 32 * slot));
+            body.extend(mubuf(0x05, 1, 5, 12, true, 0)); // store v1, v2
+            body.extend(mubuf(0x0E, 4, 0, 8, false, 8 * 16)); // read the element back
+            body.push(vop1(0x001, 0, vgpr(4 + k as u8)));
+            let shader = build_cs(&body, true);
+            let typed = Typed { slot, format: DXGI_FORMAT_R32G32B32A32_FLOAT, stride: 0, read: None };
+            let got = run(&host, &shader, &[data], Some(typed)).expect("run");
+            assert_eq!(got[0], data[k as usize], "buffer_store_format_xy channel {k}: {:#010x}", got[0]);
+        }
+        eprintln!("buffer_store_format_xy of a typed view: two channels");
+    }
+
+    /// `buffer_atomic_cmpswap` on the output UAV: the program stores A at
+    /// element 0, then swaps in B against comparand A, so the element holds B
+    /// (VDATA[0] is the replacement, VDATA[1] the comparand).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn buffer_atomic_cmpswap_updates_the_element() {
+        let vals = [
+            0x0000_0000u32, 0x0000_0001, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF,
+            0x0000_FFFF, 0xFFFF_0000, 0xAAAA_AAAA, 0x5555_5555, 0x0123_4567,
+        ];
+        let cases: Vec<[u32; 4]> = vals
+            .iter()
+            .flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0]))
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        words.push(vop1(0x001, 0, 0x80)); // v0 = 0 (address)
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0)); // [0] = A
+        words.push(vop1(0x001, 3, vgpr(1))); // v3 = A (the comparand)
+        words.extend_from_slice(&mubuf(0x031, 2, 0, 8, false, 0)); // cmpswap v2 (src B), v3 (cmp A)
+        words.extend_from_slice(&mubuf(0x00C, 4, 0, 8, false, 0)); // read it back
+        words.push(vop1(0x001, 0, vgpr(4)));
+        words.push(S_ENDPGM);
+        let shader = build_cs_parts(
+            words,
+            8,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Uav, 0, 4)],
+            StageIo::Cs(ComputeIo { rsrc2: (5 << 1) | (1 << 15), threads: [1, 1, 1] }),
+        );
+        let got = run(&host, &shader, &cases, None).expect("run");
+        for (i, &c) in cases.iter().enumerate() {
+            assert_eq!(got[i], c[1], "cmpswap case {i}: {c:?}");
+        }
+        eprintln!("buffer_atomic_cmpswap: {} cases", cases.len());
     }
 
     /// `buffer_store_format_d16_x` of a typed `R16_FLOAT` view writes the
@@ -4397,9 +4728,10 @@ mod gpu {
             .collect();
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let host = checked_device(false).expect("a D3D12 device");
-        let apply: [(u32, &str, fn(u32, u32) -> u32); 2] = [
+        let apply: [(u32, &str, fn(u32, u32) -> u32); 3] = [
             (0xF054_0108, "umin", u32::min),
             (0xF064_0108, "or", |a, b| a | b),
+            (0xF044_0108, "add", u32::wrapping_add),
         ];
         for (word, name, f) in apply {
             let mut words = vec![s_mov_b32(5, 0x80)];
