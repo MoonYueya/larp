@@ -2854,6 +2854,102 @@ mod gpu {
         eprintln!("buffer_store variants: 4 opcodes x up to 4 dwords");
     }
 
+    /// `tbuffer_load_format_x/xy/xyz/xyzw` of the formats those opcodes
+    /// carry (one more channel each): every channel converts as the
+    /// console's buffer unit does (nearest quotient; signed codes
+    /// sign-extended with the -1.0 ends; the 10/11-bit floats widened).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn tbuffer_load_format_variants_convert_channels() {
+        let cases: Vec<[u32; 4]> = vec![
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+            [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF],
+            [0x7F80_81FE, 0x0102_0304, 0xFEFF_0080, 0x7F7F_7F7F],
+            [0x8080_8080, 0x00FF_00FF, 0x3C00_BC00, 0x1234_5678],
+            [0x0102_03FF, 0x81FE_7F00, 0x8001_FFFF, 0x0042_00C3],
+        ];
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        fn unorm(code: u32, w: u32) -> u32 {
+            let d = (1u32 << w) - 1;
+            if code == d { 1.0f32.to_bits() } else { super::nearest(code, d) }
+        }
+        fn snorm(code: u32, w: u32) -> u32 {
+            let top = (1i32 << (w - 1)) - 1;
+            let s = (((code << (32 - w)) as i32) >> (32 - w)).max(-top);
+            let m = s.unsigned_abs();
+            let q = if m == top as u32 { 1.0f32.to_bits() } else { super::nearest(m, top as u32) };
+            if s < 0 { q | 0x8000_0000 } else { q }
+        }
+        // R11G11B10_FLOAT: unsigned floats, 5-bit exponent, no sign.
+        fn ufloat(code: u32, width: u32) -> u32 {
+            let mantissa = width - 5;
+            let (e, m) = (code >> mantissa, code & ((1 << mantissa) - 1));
+            let scale = (1u64 << mantissa) as f64;
+            let v = if e == 0 {
+                m as f64 / scale * 2f64.powi(-14)
+            } else {
+                (1.0 + m as f64 / scale) * 2f64.powi(e as i32 - 15)
+            };
+            (v as f32).to_bits()
+        }
+        // (opcode, format, channel widths low bits up, conversion)
+        let matrix: &[(u8, u8, &[u32], fn(u32, u32) -> u32)] = &[
+            (0, 1, &[8], unorm),
+            (0, 2, &[8], snorm),
+            (0, 7, &[16], unorm),
+            (0, 8, &[16], snorm),
+            (1, 14, &[8, 8], unorm),
+            (1, 15, &[8, 8], snorm),
+            (1, 23, &[16, 16], unorm),
+            (1, 24, &[16, 16], snorm),
+            (2, 36, &[11, 11, 10], ufloat),
+            (3, 56, &[8, 8, 8, 8], unorm),
+            (3, 57, &[8, 8, 8, 8], snorm),
+            (3, 65, &[16, 16, 16, 16], unorm),
+            (3, 66, &[16, 16, 16, 16], snorm),
+            (3, 75, &[32, 32, 32, 32], |code, _| code),
+            (3, 77, &[32, 32, 32, 32], |code, _| code),
+        ];
+        for &(op, format, widths, conv) in matrix {
+            assert_eq!(usize::from(op) + 1, widths.len(), "op {op} format {format}");
+            for k in 0..widths.len() {
+                // The case's four dwords are the element: stored at byte 0,
+                // then loaded as the format into v4..; channel `k` is moved
+                // to v0 and stored as the result.
+                let mut body = vec![
+                    0x38u32 << 26 | 0x1E << 18, // buffer_store_dwordx4 v1..v4, off
+                    0x80 << 24 | (8 >> 2) << 16 | 1 << 8,
+                ];
+                body.extend_from_slice(&mtbuf(op, 4, 8, format));
+                body.push(vop1(0x001, 0, vgpr(4 + k as u8)));
+                let shader = build_valu_cs(&body);
+                let got = run(&host, &shader, &cases, None).expect("run");
+                let bit: u32 = widths[..k].iter().sum();
+                let w = widths[k];
+                let m = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
+                for (i, d) in cases.iter().enumerate() {
+                    let code = d[(bit / 32) as usize] >> (bit % 32) & m;
+                    // The 10/11-bit formats' top exponent (a number in D3D's
+                    // model, infinity as f16) is left out: the console's
+                    // fixed-function conversion there is uncharted, and larp
+                    // widens these formats through f16.
+                    if format == 36 && code >> (w - 5) == 31 {
+                        eprintln!("tbuffer_load_format format 36 channel {k} of {d:08x?}: top exponent, skipped");
+                        continue;
+                    }
+                    let want = conv(code, w);
+                    assert_eq!(
+                        got[i], want,
+                        "tbuffer_load_format op {op} format {format} channel {k} of {d:08x?}: {:#010x} != {want:#010x}",
+                        got[i]
+                    );
+                }
+            }
+        }
+        eprintln!("tbuffer_load_format variants: {}, formats paired with their opcode", matrix.len());
+    }
+
     /// `s_movk_i32` sign-extends its 16-bit immediate (which sits in the
     /// instruction word, so one program per immediate).
     #[cfg(feature = "difftest")]
