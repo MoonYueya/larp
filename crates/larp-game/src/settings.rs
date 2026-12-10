@@ -645,6 +645,14 @@ mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
 
     #[test]
+    fn the_upscaler_offers_ray_reconstruction_as_four() {
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").expect("the upscaler option");
+        assert!(upscaler.choices.iter().any(|c| c.text == "dlss-rr" && c.value == 4.0));
+        assert!(upscaler.choices.iter().any(|c| c.text == "dlss" && c.value == 1.0));
+        assert_eq!(upscaler.choices[0].value, 0.0);
+    }
+
+    #[test]
     fn a_renamed_key_leads_to_an_option_and_its_old_key_is_no_option() {
         for &(old, new) in RENAMED_KEYS {
             assert!(SETTINGS.iter().any(|s| s.key == new), "{new} is no option");

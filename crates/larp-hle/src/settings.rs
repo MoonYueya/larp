@@ -1249,4 +1249,30 @@ mod tests {
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
     }
+
+    /// `upscaler` read from a variable of its own, so no other test or the
+    /// user's environment can race it.
+    fn upscaler_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_RR_UPSCALER";
+        let def = SETTINGS.iter().find(|s| s.target == Target::Upscaler).unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn upscaler_env_reaches_ray_reconstruction_by_text_and_number() {
+        assert_eq!(upscaler_from_env("dlss-rr").map(|(_, v)| v), Some(4.0));
+        assert_eq!(upscaler_from_env(" DLSS-RR ").map(|(_, v)| v), Some(4.0));
+        assert_eq!(upscaler_from_env("4").map(|(_, v)| v), Some(4.0));
+        assert_eq!(upscaler_from_env("dlss").map(|(_, v)| v), Some(1.0));
+        assert_eq!(upscaler_from_env("junk"), None);
+    }
 }

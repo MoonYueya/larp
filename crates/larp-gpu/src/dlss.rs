@@ -157,10 +157,35 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// not ready leaves the title's own ([`status`] says why). Ray
+/// Reconstruction asked where it is not there is Super Resolution, not the
+/// title's own: its guides and models are the only part missing.
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    let picked = pick(asked, ready);
+    if asked == DLSS_RR && !matches!(picked, DLSS_RR | OWN) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let why = MISSING[DLSS_RR as usize - 1]
+                .get()
+                .or_else(|| MISSING[DLSS as usize - 1].get())
+                .map(String::as_str)
+                .unwrap_or("not readied");
+            tracing::warn!(
+                why,
+                "DLSS Ray Reconstruction is not available; DLSS Super Resolution answers instead"
+            );
+        }
+    }
+    picked
+}
+
+/// The upscaler that answers for `asked`, given what is `ready`: [`DLSS`]
+/// and [`FSR`] in the default's order, the title's own with neither.
+fn pick(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        DLSS_RR if !ready(DLSS_RR) => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
     }
@@ -1675,6 +1700,8 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+/// What the card's time decoding the G-buffer's guides goes under.
+pub(crate) const CARD_RR_GUIDES: &str = "layer: DLSS RR guides";
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
@@ -2018,12 +2045,13 @@ fn rr_guides(
     let (Some(albedo), Some(normals), Some(specular)) = (albedo, normals, specular) else {
         return Err("a G-buffer target has no host copy");
     };
+    crate::cardzones::own(list, CARD_RR_GUIDES);
     crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_rr_preset, History, parse_negate_jitter, parse_preset};
+    use super::{DLSS, DLSS_RR, FSR, OWN, History, parse_negate_jitter, parse_preset, parse_rr_preset, pick};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2080,6 +2108,24 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn rr_asked_without_it_answers_with_super_resolution() {
+        let dlss = |u: u32| u == DLSS;
+        let both = |u: u32| u == DLSS || u == DLSS_RR;
+        let fsr = |u: u32| u == FSR;
+        // RR there: RR. RR gone: DLSS, not the title's own.
+        assert_eq!(pick(DLSS_RR, both), DLSS_RR);
+        assert_eq!(pick(DLSS_RR, dlss), DLSS);
+        assert_eq!(pick(DLSS_RR, fsr), FSR);
+        assert_eq!(pick(DLSS_RR, |_| false), OWN);
+        // Unset stays what it was: DLSS, else FSR, else the title's own.
+        assert_eq!(pick(super::DEFAULT, both), DLSS);
+        assert_eq!(pick(super::DEFAULT, fsr), FSR);
+        assert_eq!(pick(super::DEFAULT, |_| false), OWN);
+        // An asked upscaler that is not ready is the title's own, as before.
+        assert_eq!(pick(FSR, dlss), OWN);
     }
 
     #[test]
