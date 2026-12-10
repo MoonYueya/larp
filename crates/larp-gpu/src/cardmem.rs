@@ -158,7 +158,7 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        (9_728u64 << 20).max(self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST)))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -166,15 +166,15 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        (self.budget / 32).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
 
 /// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+const MARGIN_LEAST: u64 = 128 << 20;
 /// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
+const RESERVE_LEAST: u64 = 128 << 20;
+const RESERVE_MOST: u64 = 512 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
