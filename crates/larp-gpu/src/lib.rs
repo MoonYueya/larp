@@ -50,8 +50,13 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+/// The title's G-buffer, watched while DLSS Ray Reconstruction is the
+/// upscaler (its guides come from it).
+mod gbuffer;
 pub mod dlss;
 pub mod dlssfg;
+/// The decode pass of DLSS Ray Reconstruction's guides.
+mod rrdecode;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
