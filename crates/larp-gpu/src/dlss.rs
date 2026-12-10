@@ -1014,12 +1014,21 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    // The probe's own capability keys, read while the map is here (said
+    // below whether or not super resolution can answer).
+    let rr_caps = crate::dlssrr::enabled().then(|| crate::dlssrr::Caps::read(&map));
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
+        if let Some(caps) = &rr_caps {
+            caps.log();
+        }
         return Err("DLSS needs a newer driver".to_owned());
     }
     if available != Some(1) {
+        if let Some(caps) = &rr_caps {
+            caps.log();
+        }
         return Err(format!(
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
@@ -1040,13 +1049,23 @@ pub fn prepare() -> Result<String, String> {
         preset,
         negate_jitter,
     });
-    Ok(format!(
+    let mut line = format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
-    ))
+    );
+    if crate::dlssrr::enabled() {
+        let probe = match crate::dlssrr::probe() {
+            Ok(report) => report.summary(),
+            Err(why) => format!("RR probe failed: {why}"),
+        };
+        tracing::info!("DLSS-RR probe: {probe}");
+        line.push_str("; ");
+        line.push_str(&probe);
+    }
+    Ok(line)
 }
 
 /// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
