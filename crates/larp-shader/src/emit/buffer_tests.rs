@@ -3157,6 +3157,90 @@ mod gpu {
         eprintln!("branch batch: 4 programs x {} cases", cases.len());
     }
 
+    /// EXEC mask ops on the GPU: `s_and_saveexec_b32/b64` narrows EXEC to the
+    /// lanes a `v_cmp` selected, `s_or_saveexec_b64` unions two such masks,
+    /// and `s_cbranch_execz` picks the path when nothing is left. The program
+    /// first stores the sentinel 9 with every lane, then in the fall-through
+    /// path stores 1; when the branch is taken no lane is left, so dword 0
+    /// keeps the sentinel (the saved mask is never read back as data, which
+    /// larp refuses). Cases compare uniformly. The wave64 programs run with 32
+    /// threads and `(a==b)`: VCC holds only the present lanes.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn exec_mask_batch_follows_saveexec_and_execz() {
+        let cases: Vec<[u32; 4]> = [
+            (0u32, 0u32, 1u32, 1u32),
+            (5, 5, 5, 5),
+            (5, 6, 1, 1),
+            (0, 1, 2, 2),
+            (0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0),
+            (7, 8, 7, 8),
+            (1, 1, 2, 3),
+            (9, 10, 0, 0),
+            (9, 10, 0, 5),
+        ]
+        .map(|(a, b, c, d)| [a, b, c, d])
+        .to_vec();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mov = |v: u32| 0xBE86_0380 | v; // s_mov_b32 s6, v (inline 128+v)
+        let vmov = 0x7E00_0206u32; // v_mov_b32 v0, s6
+        let cmp12 = 0x7D84_0501u32; // v_cmp_eq_u32 vcc, v1, v2
+        let cmp34 = 0x7D84_0903u32; // v_cmp_eq_u32 vcc, v3, v4
+        // Sentinel 9 under every lane, then `ops` narrow (or union) EXEC, then
+        // the branch skips the 1 under EXEC=0 (4 dwords over the fall-through
+        // path).
+        let prologue = |ops: &[u32]| {
+            let mut b = vec![mov(9), vmov];
+            b.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            b.push(cmp12);
+            b.extend_from_slice(ops);
+            b.push(s_cbranch_execz(4));
+            b.push(mov(1));
+            b.push(vmov);
+            b.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            b
+        };
+        let run_body = |body: Vec<u32>, threads: [u32; 3], wave64: bool| {
+            run(&host, &build_cs_with(&body, false, threads, wave64, true), &cases, None)
+        };
+
+        let got = run_body(prologue(&[s_and_saveexec_vcc(20)]), [32, 1, 1], false)
+            .expect("and_saveexec_b32");
+        let want: Vec<u32> = cases.iter().map(|c| if c[0] == c[1] { 1 } else { 9 }).collect();
+        assert_eq!(got, want, "s_and_saveexec_b32 + s_cbranch_execz");
+
+        let got = run_body(prologue(&[s_and_saveexec_vcc64(20)]), [32, 1, 1], true)
+            .expect("and_saveexec_b64");
+        assert_eq!(got, want, "s_and_saveexec_b64 + s_cbranch_execz");
+
+        // s_or_saveexec_b64 s21, vcc after the first narrow: the union of the
+        // two comparisons. Empty only when the first mask was empty.
+        let or_saveexec64 = 0xBE80_0000u32 | 21 << 16 | 0x25 << 8 | VCC_LO;
+        let got = run_body(
+            prologue(&[s_and_saveexec_vcc64(20), cmp34, or_saveexec64]),
+            [32, 1, 1],
+            true,
+        )
+        .expect("or_saveexec_b64");
+        assert_eq!(got, want, "s_or_saveexec_b64 + s_cbranch_execz");
+
+        // s_andn2_wrexec_b32 sets EXEC = S & ~EXEC (S is the source, not the
+        // mask that survives): after the compare narrowed EXEC, any nonzero S
+        // outside it keeps the wave.
+        let wenable: Vec<u32> =
+            cases.iter().map(|c| if c[0] != c[1] && c[2] != 0 { 1 } else { 9 }).collect();
+        let wrexec32 = 0xBE80_0000u32 | 24 << 16 | 0x47 << 8 | 2; // s_andn2_wrexec_b32 s24, s2
+        let mut wbody = vec![0xBE86_0389u32, 0x7E00_0206];
+        wbody.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        wbody.extend_from_slice(&[0x7DA4_0501, wrexec32, s_cbranch_execz(4), 0xBE86_0381, 0x7E00_0206]);
+        wbody.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        let got = run_body(wbody, [32, 1, 1], false).expect("andn2_wrexec_b32");
+        assert_eq!(got, wenable, "s_andn2_wrexec_b32 + s_cbranch_execz");
+
+        eprintln!("exec mask batch: 4 programs x {} cases", cases.len());
+    }
+
     /// LDS round trip: `ds_write_b32` stores the case's word at LDS[0] and
     /// `ds_read_b32` reads it back (one thread, same address).
     #[cfg(feature = "difftest")]
