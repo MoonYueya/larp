@@ -20,7 +20,7 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -146,6 +146,39 @@ unsafe impl Sync for Shared {}
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// Compiles the passes on a thread of its own when frame generation is asked for at startup, so the
+/// first frame that generates one does not wait for them (measured 362 ms on the title's thread).
+/// Nothing happens when `LARP_FRAME_GENERATION` is off: that is every run unless asked.
+pub(crate) fn warm(device: &ID3D12Device) {
+    let asked = std::env::var("LARP_FRAME_GENERATION").ok();
+    let on = match asked.as_deref().map(str::trim) {
+        Some(v) => !v.is_empty() && !v.eq_ignore_ascii_case("off") && v != "0",
+        None => false,
+    };
+    if !on {
+        return;
+    }
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let device = device.clone();
+    let began = std::time::Instant::now();
+    let spawned = std::thread::Builder::new().name("mvfg warm".to_owned()).spawn(move || match shared(&device) {
+        Ok(_) => tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
+            "MVFG frame generation: passes warmed on a thread of their own, before the first is asked for"
+        ),
+        Err(why) => tracing::warn!(
+            error = %why,
+            "MVFG frame generation: warming failed; the first frame that asks compiles them"
+        ),
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "MVFG frame generation: no thread to warm its passes on");
+    }
 }
 
 impl Shared {

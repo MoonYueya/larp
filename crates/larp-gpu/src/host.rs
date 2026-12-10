@@ -3691,6 +3691,9 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
+        // Frame generation asked for at startup compiles its passes now, off the title's thread, so
+        // the first frame it generates does not pay for them (measured 255-362 ms).
+        crate::mvfg::warm(&device);
         Ok(Host {
             device,
             queues: [queue, compute],
