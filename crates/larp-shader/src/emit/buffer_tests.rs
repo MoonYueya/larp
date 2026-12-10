@@ -862,6 +862,33 @@ mod gpu {
         uav: bool,
         out_dwords: u32,
     ) -> Result<Vec<u32>, String> {
+        run_textured_fmt(
+            host,
+            shader,
+            cases,
+            texels,
+            width,
+            height,
+            uav,
+            out_dwords,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+        )
+    }
+
+    /// [`run_textured_n`] with the texture's format: `R32_UINT` holds one word
+    /// per texel, the four-component formats sixteen bytes.
+    #[cfg(feature = "difftest")]
+    fn run_textured_fmt(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        texels: &[[u32; 4]],
+        width: u32,
+        height: u32,
+        uav: bool,
+        out_dwords: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Vec<u32>, String> {
         let root = host
             .root_signature_for(&[(shader, D3D12_SHADER_VISIBILITY_ALL)])
             .map_err(|e| format!("root signature: {e}"))?;
@@ -870,8 +897,9 @@ mod gpu {
             .map_err(|e| format!("pipeline state: {e}"))?;
         let device = &host.device;
         let n = cases.len() as u64;
+        let texel_bytes = if format == DXGI_FORMAT_R32_UINT { 4u32 } else { 16 };
         // D3D12 wants a placed footprint's rows 256-byte aligned.
-        let row_pitch = (width * 16 + 255) & !255;
+        let row_pitch = (width * texel_bytes + 255) & !255;
         let bytes = (row_pitch * height) as usize;
         // SAFETY: D3D12 calls on live objects with valid descriptions; every
         // resource outlives the list's execution (waited for below).
@@ -908,8 +936,10 @@ mod gpu {
             for y in 0..height as usize {
                 for x in 0..width as usize {
                     let t = texels[y * width as usize + x];
-                    let at = q.cast::<u8>().add(y * row_pitch as usize + x * 16);
-                    std::ptr::copy_nonoverlapping(t.as_ptr().cast::<u8>(), at, 16);
+                    let at = q
+                        .cast::<u8>()
+                        .add(y * row_pitch as usize + x * texel_bytes as usize);
+                    std::ptr::copy_nonoverlapping(t.as_ptr().cast::<u8>(), at, texel_bytes as usize);
                 }
             }
             upload.Unmap(0, None);
@@ -919,7 +949,7 @@ mod gpu {
                 Height: height,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -949,7 +979,7 @@ mod gpu {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Format: format,
                             Width: width,
                             Height: height,
                             Depth: 1,
@@ -990,7 +1020,7 @@ mod gpu {
             let at = |k: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
             if uav {
                 let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Format: format,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
@@ -999,7 +1029,7 @@ mod gpu {
                 device.CreateUnorderedAccessView(&tex, None, Some(&view), at(1));
             } else {
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -3241,6 +3271,38 @@ mod gpu {
         eprintln!("exec mask batch: 4 programs x {} cases", cases.len());
     }
 
+    /// `s_andn2_wrexec_b64` in the shape the corpus uses: both register fields
+    /// name the mask pair (`s6, s6`), EXEC becomes S & ~EXEC. With S all ones
+    /// and EXEC full this empties EXEC, so the branch skips the 1 and the
+    /// sentinel 9 stays. A mask that leaves lanes alive needs a 64-lane host
+    /// wave (this device's maximum is 32), so only the emptying path runs
+    /// here.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn s_andn2_wrexec_b64_zeroes_exec_for_a_full_mask() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("a D3D12 device");
+        let mut body = vec![
+            0xBE86_0389u32, // s_mov_b32 s6, 9 (sentinel)
+            0x7E00_0206,    // v_mov_b32 v0, s6
+        ];
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        body.extend_from_slice(&[
+            0xBE86_03C1, // s_mov_b32 s6, -1
+            0xBE87_03C1, // s_mov_b32 s7, -1
+            0xBE94_2406, // s_and_saveexec_b64 s[20:21], s[6:7] (EXEC stays full)
+            0xBE86_3A06, // s_andn2_wrexec_b64 s6, s6 -> EXEC empty
+            s_cbranch_execz(4),
+            0xBE86_0381, // s_mov_b32 s6, 1
+            0x7E00_0206, // v_mov_b32 v0, s6
+        ]);
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        let shader = build_cs_with(&body, false, [32, 1, 1], true, true);
+        let got = run(&host, &shader, &[[0, 0, 0, 0]], None).expect("andn2_wrexec_b64");
+        assert_eq!(got, [9], "s_andn2_wrexec_b64 + s_cbranch_execz");
+        eprintln!("s_andn2_wrexec_b64: full mask empties EXEC");
+    }
+
     /// LDS round trip: `ds_write_b32` stores the case's word at LDS[0] and
     /// `ds_read_b32` reads it back (one thread, same address).
     #[cfg(feature = "difftest")]
@@ -4235,6 +4297,53 @@ mod gpu {
         eprintln!("image_sample: {} texels sampled", cases.len());
     }
 
+    /// `image_sample_b` with a zero bias at each texel's centre with a point,
+    /// clamp sampler: the sampled x is the texel's (level 0 stays the base
+    /// level).
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn image_sample_b_reads_the_texel() {
+        let (w, h) = (4u32, 4u32);
+        let texels = texture_texels(w, h);
+        let cases: Vec<[u32; 4]> = (0..w * h)
+            .map(|i| {
+                let u = (i % w) as f32 + 0.5;
+                let v = (i / w) as f32 + 0.5;
+                [(u / w as f32).to_bits(), (v / h as f32).to_bits(), 0, 0]
+            })
+            .collect();
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_wide_off(3, 8, 4, 0)); // image descriptor, entry 0
+        words.extend_from_slice(&s_load_dwordx4_off(20, 4, 64)); // output buffer, entry 2
+        for (dst, value) in [(16u8, 0x0000_00C9u32), (17, 0), (18, 0), (19, 0)] {
+            words.push(0xBE80_0000 | (dst as u32) << 16 | 0x03 << 8 | 0xFF);
+            words.push(value);
+        }
+        words.push(vop1(0x001, 1, 0x80)); // v1 = 0.0f (the bias comes first)
+        words.push(vop1(0x001, 2, sgpr(0))); // v2 = u
+        words.push(vop1(0x001, 3, sgpr(1))); // v3 = v
+        words.push(0xF094_0108); // image_sample_b v0, v[1], s[8:15], s[16:19]
+        words.push(0x0082_0001);
+        words.extend_from_slice(&buffer_store_dword(0, 20, 0));
+        words.push(S_ENDPGM);
+        let shader = build_cs_parts(
+            words,
+            4,
+            vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            vec![image_used(ResourceType::Srv, 0, 8), image_used(ResourceType::Uav, 16, 4)],
+            StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [4, 1, 1] }),
+        );
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = checked_device(false).expect("a D3D12 device");
+        let got = run_textured(&host, &shader, &cases, &texels, w, h, false).expect("run");
+        let want: Vec<u32> = texels.iter().map(|t| t[0]).collect();
+        assert_eq!(got, want, "image_sample_b did not return the texel");
+        eprintln!("image_sample_b: {} texels sampled", cases.len());
+    }
+
     /// `image_store` of the case's four words to texel (`s0 & 3`, `s1 & 3`),
     /// read back with `image_load` in the same program: the stored x.
     #[cfg(feature = "difftest")]
@@ -4271,6 +4380,63 @@ mod gpu {
         let want: Vec<u32> = cases.iter().map(|c| c[0]).collect();
         assert_eq!(got, want, "image_store did not write the texel");
         eprintln!("image_store: {} texels written and read back", cases.len());
+    }
+
+    /// `image_atomic_umin` / `image_atomic_or` on an `R32_UINT` texel: each
+    /// case atomically applies its value (s2) to texel (`s0 & 3`, `s1 & 3`),
+    /// then `image_load` reads the texel back. The texels start at
+    /// `0x3F80_0000 + i`, so the two operations disagree on most cases.
+    #[cfg(feature = "difftest")]
+    #[test]
+    fn image_atomic_umin_and_or_apply_to_the_texel() {
+        let (w, h) = (4u32, 4u32);
+        let texels = texture_texels(w, h);
+        let vals = [0u32, 0xFFFF_FFFF, 0x0000_FFFF, 0xF000_0000, 0x3F80_0000];
+        let cases: Vec<[u32; 4]> = (0..w * h)
+            .map(|i| [i % w, i / w, vals[i as usize % vals.len()], 0])
+            .collect();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = checked_device(false).expect("a D3D12 device");
+        let apply: [(u32, &str, fn(u32, u32) -> u32); 2] = [
+            (0xF054_0108, "umin", u32::min),
+            (0xF064_0108, "or", |a, b| a | b),
+        ];
+        for (word, name, f) in apply {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_wide_off(3, 8, 4, 32)); // UAV image descriptor, entry 1
+            words.extend_from_slice(&s_load_dwordx4_off(20, 4, 64)); // output buffer, entry 2
+            words.push(vop1(0x001, 4, sgpr(2))); // v4 = value
+            words.push(vop1(0x001, 8, sgpr(0))); // v8 = u
+            words.push(vop1(0x001, 9, sgpr(1))); // v9 = v
+            words.push(word); // image_atomic_* v4, v[8], s[8:15]
+            words.push(0x0002_0408);
+            words.push(0xF000_0108); // image_load v0, v[8], s[8:15], dmask x
+            words.push(0x0002_0008);
+            words.extend_from_slice(&buffer_store_dword(0, 20, 0));
+            words.push(S_ENDPGM);
+            let shader = texture_cs(
+                words,
+                10,
+                vec![image_used(ResourceType::Uav, 8, 8), image_used(ResourceType::Uav, 16, 4)],
+            );
+            let got = run_textured_fmt(
+                &host,
+                &shader,
+                &cases,
+                &texels,
+                w,
+                h,
+                true,
+                1,
+                DXGI_FORMAT_R32_UINT,
+            )
+            .expect(name);
+            let want: Vec<u32> = (0..w * h)
+                .map(|i| f(texels[i as usize][0], cases[i as usize][2]))
+                .collect();
+            assert_eq!(got, want, "image_atomic_{name}");
+        }
+        eprintln!("image_atomic_umin/or: {} texels", cases.len());
     }
 }
 
