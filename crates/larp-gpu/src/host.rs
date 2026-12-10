@@ -15508,6 +15508,7 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            crate::rt::tops_line(line_frames);
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();

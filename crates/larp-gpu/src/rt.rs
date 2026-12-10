@@ -613,6 +613,44 @@ const C_REHYDRATES: usize = 2;
 const C_COPIES: usize = 3;
 const C_UPDATE_WITHOUT: usize = 4;
 const C_TOPS: usize = 5;
+
+/// The instance tables the title built top levels from since the last line: the buffer's
+/// address, once per build, so a frame's repeats of one table can be counted.
+static TOPS_SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A capture's line, in every build: how many top-level builds a frame, how many distinct
+/// instance tables, and how often the most repeated one was built.
+pub(crate) fn tops_line(frames: f64) {
+    let mut seen = std::mem::take(&mut *TOPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    if seen.is_empty() {
+        return;
+    }
+    let total = seen.len();
+    seen.sort_unstable();
+    let (unique, most) = repeats(&seen);
+    tracing::info!(
+        "tlas duplicates per frame over {frames:.0} frames: {:.2} top-level builds, {:.2} distinct instance tables, the most repeated {most} times",
+        total as f64 / frames.max(1.0),
+        unique as f64 / frames.max(1.0),
+    );
+}
+
+/// How many distinct values a sorted run holds, and how often its longest repeat occurs.
+fn repeats(sorted: &[u64]) -> (usize, usize) {
+    let (mut unique, mut most, mut run) = (0usize, 1usize, 0usize);
+    let mut before = None;
+    for &value in sorted {
+        if before == Some(value) {
+            run += 1;
+            most = most.max(run);
+        } else {
+            unique += 1;
+            run = 1;
+            before = Some(value);
+        }
+    }
+    (unique, most)
+}
 const C_FREED: usize = 6;
 const C_FREED_OTHER: usize = 7;
 const C_COPY_WITHOUT: usize = 8;
@@ -3439,6 +3477,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 k,
                 at,
             ));
+            if job.top && !rehydrate {
+                // SAFETY: a top-level build's inputs hold the instance descs union arm.
+                let instances = unsafe { inputs.Anonymous.InstanceDescs };
+                TOPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(instances);
+            }
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
                 (_, true, _) => C_TOPS,
@@ -5320,5 +5363,30 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+#[cfg(test)]
+mod tlas_repeat_tests {
+    use super::repeats;
+
+    #[test]
+    fn one_table_built_five_times_is_one_distinct_and_five_most() {
+        assert_eq!(repeats(&[7, 7, 7, 7, 7]), (1, 5));
+    }
+
+    #[test]
+    fn three_tables_of_two_each_are_three_distinct() {
+        assert_eq!(repeats(&[1, 1, 2, 2, 3, 3]), (3, 2));
+    }
+
+    #[test]
+    fn all_distinct_has_no_repeat() {
+        assert_eq!(repeats(&[1, 2, 3]), (3, 1));
+    }
+
+    #[test]
+    fn nothing_built_is_no_distinct() {
+        assert_eq!(repeats(&[]), (0, 1));
     }
 }
