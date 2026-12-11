@@ -341,7 +341,7 @@
     "menu.controls.vehicle_auto_center.label": "Vehicle auto-center",
     "menu.controls.wheel_invert.about": "Reverse scroll wheel direction for weapon/radio cycling.",
     "menu.controls.wheel_invert.label": "Invert wheel scroll",
-    "menu.default.dlss_or_fsr": "DLSS на NVIDIA, иначе FSR",
+    "menu.default.dlss_or_fsr": "DLSS/FSR",
     "menu.effect.env": "Задано переменной {0}={1}; значение из файла не используется.",
     "menu.effect.now": "Применяется сразу.",
     "menu.effect.reset": "Применяется сразу: игра пересоздаёт ресурсы рендера.",

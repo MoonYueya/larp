@@ -344,7 +344,7 @@
         "menu.controls.vehicle_auto_center.label": "Vehicle auto-center",
         "menu.controls.wheel_invert.about": "Reverse scroll wheel direction for weapon/radio cycling.",
         "menu.controls.wheel_invert.label": "Invert wheel scroll",
-        "menu.default.dlss_or_fsr": "Destekleniyorsa DLSS, yoksa FSR",
+        "menu.default.dlss_or_fsr": "DLSS/FSR",
         "menu.effect.env": "Ortamda {0}={1} ile sabitlendi; dosyadaki değer kullanılmaz.",
         "menu.effect.now": "Hemen etkili olur.",
         "menu.effect.reset": "Hemen etkili olur: oyun işleyici kaynaklarını yeniden oluşturur.",

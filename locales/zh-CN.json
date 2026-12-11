@@ -347,7 +347,7 @@
         "menu.controls.vehicle_auto_center.label": "车辆自动回正",
         "menu.controls.wheel_invert.about": "反转滚轮方向，用于切换武器/电台。",
         "menu.controls.wheel_invert.label": "反转滚轮",
-        "menu.default.dlss_or_fsr": "支持则用 DLSS，否则用 FSR",
+        "menu.default.dlss_or_fsr": "DLSS/FSR",
         "menu.effect.env": "由环境变量 {0}={1} 固定，配置文件中的值不生效。",
         "menu.effect.now": "立即生效。",
         "menu.effect.reset": "立即生效：游戏将重建渲染器资源。",

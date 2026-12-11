@@ -347,7 +347,7 @@
         "menu.controls.vehicle_auto_center.label": "Vehicle auto-center",
         "menu.controls.wheel_invert.about": "Reverse scroll wheel direction for weapon/radio cycling.",
         "menu.controls.wheel_invert.label": "Invert wheel scroll",
-        "menu.default.dlss_or_fsr": "DLSS si supporté, sinon FSR",
+        "menu.default.dlss_or_fsr": "DLSS/FSR",
         "menu.effect.env": "Fixé par {0}={1} dans l'environnement ; la valeur du fichier est ignorée.",
         "menu.effect.now": "Prend effet immédiatement.",
         "menu.effect.reset": "Prend effet immédiatement : le titre recrée les ressources du moteur de rendu.",

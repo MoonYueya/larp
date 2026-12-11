@@ -2376,6 +2376,41 @@ mod locale_tests {
         keys
     }
 
+    /// One message's text from a locale file, read as [`message_keys`] reads
+    /// it.
+    fn message_text(locale: &str, wanted: &str) -> Option<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("locales")
+            .join(locale);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut in_messages = false;
+        for line in text.lines() {
+            if !in_messages {
+                if line.contains("\"messages\"") && line.contains('{') {
+                    in_messages = true;
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('}') {
+                break;
+            }
+            let Some(after_quote) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let Some((key, rest)) = after_quote.split_once("\":") else {
+                continue;
+            };
+            if key == wanted {
+                return rest.trim().strip_prefix('"')?.strip_suffix(',').and_then(|v| v.strip_suffix('"')).map(str::to_owned);
+            }
+        }
+        None
+    }
+
     #[test]
     fn english_and_simplified_chinese_share_every_menu_controls_key() {
         let en = message_keys("en.json");
@@ -2393,6 +2428,23 @@ mod locale_tests {
         );
         for key in controls {
             assert!(zh.contains(key), "zh-CN.json is missing {key}");
+        }
+    }
+
+    /// The classic panel holds the upscaler's default as "default (DLSS/FSR)"
+    /// in a value column of 26: a name long enough to pass it makes the row
+    /// drop its when column while the rows around it keep theirs.
+    #[test]
+    fn the_default_upscaler_value_fits_its_column_in_every_locale() {
+        for locale in ["en.json", "zh-CN.json", "zh-TW.json", "de.json", "es.json", "fr.json", "it.json", "pl.json", "pt-BR.json", "ru.json", "tr.json"] {
+            let word = message_text(locale, "menu.value.default").unwrap_or_else(|| panic!("{locale}: no menu.value.default"));
+            let name = message_text(locale, "menu.default.dlss_or_fsr")
+                .unwrap_or_else(|| panic!("{locale}: no menu.default.dlss_or_fsr"));
+            let value = larp_core::i18n::display_width(&word) + 3 + larp_core::i18n::display_width(&name);
+            assert!(
+                value < 26,
+                "{locale}: default ({name}) is {value} columns; the value column is 26"
+            );
         }
     }
 }

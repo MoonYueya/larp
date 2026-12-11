@@ -346,7 +346,7 @@
         "menu.controls.vehicle_auto_center.label": "Vehicle auto-center",
         "menu.controls.wheel_invert.about": "Reverse scroll wheel direction for weapon/radio cycling.",
         "menu.controls.wheel_invert.label": "Invert wheel scroll",
-        "menu.default.dlss_or_fsr": "支援則用 DLSS，否則用 FSR",
+        "menu.default.dlss_or_fsr": "DLSS/FSR",
         "menu.effect.env": "由環境變數 {0}={1} 固定，設定檔中的值不會生效。",
         "menu.effect.now": "立即生效。",
         "menu.effect.reset": "立即生效：遊戲將重建算圖器資源。",
