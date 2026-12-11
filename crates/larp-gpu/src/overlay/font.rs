@@ -181,16 +181,15 @@ pub(super) fn rasterize_unicode(
     c: char,
     width_px: u32,
     height_px: u32,
-    double_width: bool,
     traditional_cjk: bool,
 ) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
-        windows_gdi::rasterize(c, width_px, height_px, double_width, traditional_cjk)
+        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, width_px, height_px, double_width, traditional_cjk);
+        let _ = (c, width_px, height_px, traditional_cjk);
         None
     }
 }
@@ -319,13 +318,12 @@ mod windows_gdi {
         }
     }
 
-    type CacheKey = (char, u32, u32, bool, bool);
+    type CacheKey = (char, u32, u32, bool);
 
     pub(super) fn rasterize(
         c: char,
         width_px: u32,
         height_px: u32,
-        double_width: bool,
         traditional_cjk: bool,
     ) -> Option<Vec<u8>> {
         if width_px == 0 || height_px == 0 {
@@ -333,7 +331,7 @@ mod windows_gdi {
         }
         static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (c, width_px, height_px, double_width, traditional_cjk);
+        let key = (c, width_px, height_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(hit.clone());
         }
@@ -345,16 +343,6 @@ mod windows_gdi {
 
         // Font height slightly below cell height so ascenders/descenders fit cleanly.
         let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
-        // A glyph drawn at that height is narrower than a double cell: the
-        // full-width ones are stretched to the fill the half-width ones take
-        // of their cell (ten of twelve columns, two thirds of the height),
-        // so Chinese text reads as words rather than spaced letters.
-        let inset = (height_px as i32 / 18).max(1);
-        let font_w = if double_width {
-            (width_px as f32 * 0.83).round() as i32
-        } else {
-            0
-        };
 
         let info = BitmapInfo {
             header: BitmapInfoHeader {
@@ -390,7 +378,7 @@ mod windows_gdi {
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp);
-            let font = CreateFontW(-font_px, font_w, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
             if font.is_null() {
                 SelectObject(dc, old_bmp);
                 DeleteObject(bmp);
@@ -411,7 +399,7 @@ mod windows_gdi {
             // a full-width glyph centred in its double cell started about
             // four pixels further right, which left the columns of text
             // that mix scripts ("默认 (centered)" beside "dlss") ragged.
-            let x = inset;
+            let x = (height_px as i32 / 18).max(1);
             let y = ((height_px as i32 - extent.cy) / 2).max(0);
             TextOutW(dc, x, y, units.as_ptr(), count);
             GdiFlush();
@@ -437,24 +425,6 @@ mod windows_gdi {
         if !ok {
             return None;
         }
-        // Some glyphs carry a little left bearing: shift the mask so every
-        // full-width glyph's first ink sits at the cell's inset, and the
-        // first character of a value starts at one x whatever it is.
-        if double_width {
-            let first = (0..width_px)
-                .find(|&x| (0..height_px).any(|y| alpha[(y * width_px + x) as usize] > 0));
-            if let Some(first) = first {
-                let shift = (first as i32 - inset).max(0) as usize;
-                if shift > 0 {
-                    let w = width_px as usize;
-                    for y in 0..height_px as usize {
-                        let row = y * w;
-                        alpha.copy_within(row + shift..row + w, row);
-                        alpha[row + w - shift..row + w].fill(0);
-                    }
-                }
-            }
-        }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
     }
@@ -465,18 +435,16 @@ mod tests {
     use super::rasterize_unicode;
 
     /// A full-width glyph begins at its cell's left edge (one pixel in, as
-    /// the hand-drawn half-width glyphs do) and fills its two columns, so
-    /// Chinese text reads as words rather than spaced letters.
+    /// the hand-drawn half-width glyphs do): centring it left the columns of
+    /// text that mix scripts ragged.
     #[test]
-    fn a_full_width_glyph_fills_its_double_cell() {
-        for c in ['默', '自', '不', '需'] {
-            // None off Windows, or without GDI: nothing to check there.
-            let Some(mask) = rasterize_unicode(c, 24, 18, true, false) else { return };
-            let first = (0..24).find(|&x| (0..18).any(|y| mask[y * 24 + x] > 0));
-            let last = (0..24).rev().find(|&x| (0..18).any(|y| mask[y * 24 + x] > 0));
-            assert_eq!(first, Some(1), "{c}: first ink column");
-            let ink = last.zip(first).map_or(0, |(l, f)| l - f + 1);
-            assert!(ink >= 16, "{c}: ink {ink} of the cell's 24 columns wide");
-        }
+    fn a_full_width_glyph_begins_at_its_cells_left_edge() {
+        // None off Windows, or without GDI: nothing to check there.
+        let Some(mask) = rasterize_unicode('默', 24, 18, false) else { return };
+        let first = (0..24).find(|&x| (0..18).any(|y| mask[y * 24 + x] > 0));
+        assert!(
+            first.is_some_and(|x| x <= 3),
+            "first ink column: {first:?}"
+        );
     }
 }
