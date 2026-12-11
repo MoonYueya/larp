@@ -87,11 +87,18 @@ impl Swallow {
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
+/// The left edge of the title, the list's labels and every line of text
+/// under them: one grid column, not spaces, so the panel's text shares an
+/// x on every page and in every language.
+const TEXT_AT: u16 = 2;
+/// The list's labels begin at the panel's text edge.
+const LABEL_AT: u16 = TEXT_AT;
 const VALUE_AT: u16 = 34;
 /// The right column's tags end against this column ([`COLUMNS`] less two
 /// clear): a tag's left edge moves with its length, its right edge does not.
 const WHEN_RIGHT: u16 = COLUMNS - 2;
+/// The columns a wrapped line may take, two clear of the panel's right edge.
+const WRAP: usize = (COLUMNS - 2 - TEXT_AT) as usize;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
@@ -1074,7 +1081,7 @@ fn page_name(page: usize) -> &'static str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![span(TEXT_AT, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let pages = visible_pages();
     let page_names: Vec<&str> = pages.iter().map(|&p| page_name(p)).collect();
     let tabs_width: u16 = page_names
@@ -1930,7 +1937,7 @@ fn show_controls(s: &State) {
         Band::Plain,
         vec![
             span(
-                1,
+                TEXT_AT,
                 larp_core::i18n::text("menu.controls.about_page"),
                 Tone::Dim,
             ),
@@ -1986,10 +1993,10 @@ fn show_controls(s: &State) {
         .get(at)
         .map(|&item| control_row_info(item).3)
         .unwrap_or("");
-    let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
+    let mut about = wrap(selected_about, WRAP);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+        rows.push(row(Band::Plain, vec![span(TEXT_AT, line, Tone::Text)]));
     }
 
     let effect_text = if s.menu.rebind.is_some() {
@@ -2002,7 +2009,7 @@ fn show_controls(s: &State) {
     } else {
         larp_core::i18n::text("menu.controls.effect.applies").to_owned()
     };
-    let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&effect_text, WRAP);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(
@@ -2019,7 +2026,7 @@ fn show_controls(s: &State) {
         ));
     }
 
-    let max_status = (COLUMNS - 2) as usize;
+    let max_status = WRAP;
     let mut status = s.menu.note.clone().unwrap_or_else(|| {
         larp_core::i18n::format(
             "menu.controls.file",
@@ -2038,7 +2045,7 @@ fn show_controls(s: &State) {
             .collect();
         status = format!("...{tail}");
     }
-    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
         larp_core::i18n::text("menu.controls.hint.rebind")
@@ -2047,7 +2054,7 @@ fn show_controls(s: &State) {
     } else {
         larp_core::i18n::text("menu.controls.hint.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
@@ -2118,7 +2125,7 @@ fn show_mfg(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, larp_core::i18n::text("menu.mfg.about_page"), Tone::Dim),
+            span(TEXT_AT, larp_core::i18n::text("menu.mfg.about_page"), Tone::Dim),
             span(count_at, count, Tone::Dim),
         ],
     ));
@@ -2152,16 +2159,16 @@ fn show_mfg(s: &State) {
     }
     rows.push(rule());
     let selected = MFG_ROWS[at];
-    let mut about = wrap(selected.about(), (COLUMNS - 2) as usize);
+    let mut about = wrap(selected.about(), WRAP);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+        rows.push(row(Band::Plain, vec![span(TEXT_AT, line, Tone::Text)]));
     }
     // The other pages' effect rows, so the panel's height matches theirs.
     for _ in 0..EFFECT_ROWS {
         rows.push(row(Band::Plain, Vec::new()));
     }
-    let max_status = (COLUMNS - 2) as usize;
+    let max_status = WRAP;
     let mut status = s.menu.note.clone().unwrap_or_else(|| {
         mfg_config_path()
             .map(|path| larp_core::i18n::format("menu.controls.file", &[&path.display()]))
@@ -2179,14 +2186,14 @@ fn show_mfg(s: &State) {
             .collect();
         status = format!("...{tail}");
     }
-    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
         larp_core::i18n::text("menu.mfg.hint.edit")
     } else {
         larp_core::i18n::text("menu.mfg.hint.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
@@ -2233,7 +2240,7 @@ fn show_classic(s: &State) {
     let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
     rows.push(row(
         Band::Plain,
-        vec![span(1, about_page, Tone::Dim), span(count_at, count, Tone::Dim)],
+        vec![span(TEXT_AT, about_page, Tone::Dim), span(count_at, count, Tone::Dim)],
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
@@ -2299,15 +2306,15 @@ fn show_classic(s: &State) {
     let special_row = list.get(at).copied().filter(|&o| special(o));
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
-        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (Some(o), _) => wrap(setting_about(o.def), WRAP),
+        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), WRAP),
+        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), WRAP),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), WRAP),
         (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+        rows.push(row(Band::Plain, vec![span(TEXT_AT, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => {
@@ -2347,13 +2354,13 @@ fn show_classic(s: &State) {
         }
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&effect, WRAP);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        rows.push(row(Band::Plain, vec![span(TEXT_AT, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, line, Tone::Later)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
@@ -2371,7 +2378,7 @@ fn show_classic(s: &State) {
     } else {
         larp_core::i18n::text("menu.hints.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(row(Band::Plain, vec![span(TEXT_AT, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
@@ -2530,6 +2537,22 @@ mod locale_tests {
                 assert!(at >= VALUE_AT + 8, "{locale} {key}: {text} starts at {at}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{COLUMNS, LABEL_AT, TEXT_AT, VALUE_AT, WHEN_RIGHT, WRAP};
+
+    /// The classic panel's text grid: the title, the list's labels and every
+    /// line under them start at one column, wrapped lines stop two columns
+    /// short of the panel's edge, and the tags end two columns short of it.
+    #[test]
+    fn the_text_grid_shares_its_edges() {
+        assert_eq!(LABEL_AT, TEXT_AT, "labels start at the text edge");
+        assert_eq!(TEXT_AT + WRAP as u16 + 2, COLUMNS, "wrapped lines end clear");
+        assert_eq!(WHEN_RIGHT + 2, COLUMNS, "tags end clear");
+        assert!(TEXT_AT < VALUE_AT && VALUE_AT < WHEN_RIGHT);
     }
 }
 

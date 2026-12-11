@@ -1399,6 +1399,7 @@ fn draw_control(
     dim: bool,
     font: Font,
     label_end: f32,
+    counter_room: f32,
     yes_no: (&str, &str),
 ) {
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
@@ -1419,15 +1420,17 @@ fn draw_control(
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
+            let end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
                 c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
             }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
+            // The count's slot is reserved on every row, so the values of
+            // rows with one choice and rows with ten end at one column.
+            let value_right = end - counter_room - geo.s(26.0);
+            let room = (value_right - label_end - geo.s(40.0)).max(geo.s(200.0));
             let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
+            c.text_right(value_right, mid, &shown, font, ink);
             if values.len() > 1 {
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
@@ -1622,6 +1625,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
     let arrow_right = 925.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
+    // The count's slot ("1 / 4") reserved for two digits on every page, so
+    // values end at one x though a row's choices and digits differ.
+    let counter_room = c.width("88  /  88", label_font);
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
@@ -1655,7 +1661,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, counter_room, yes_no);
             }
         }
     }
