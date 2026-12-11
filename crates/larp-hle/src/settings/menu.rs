@@ -1890,6 +1890,9 @@ fn show_controls(s: &State) {
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
     rows.push(title_row(TAB_CONTROLS));
+    // The position in the list against the right edge, as the other pages.
+    let count = format!("{}/{}", at + 1, list.len());
+    let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
     rows.push(row(
         Band::Plain,
         vec![
@@ -1898,7 +1901,7 @@ fn show_controls(s: &State) {
                 larp_core::i18n::text("menu.controls.about_page"),
                 Tone::Dim,
             ),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+            span(count_at, count, Tone::Dim),
         ],
     ));
     rows.push(rule());
@@ -2076,16 +2079,24 @@ fn show_mfg(s: &State) {
     let at = s.menu.cursor[TAB_MFG].min(MFG_ROWS.len() - 1);
     let mut rows = Vec::new();
     rows.push(title_row(TAB_MFG));
+    // The position in the list against the right edge, as the other pages.
+    let count = format!("{}/{}", at + 1, MFG_ROWS.len());
+    let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
     rows.push(row(
         Band::Plain,
         vec![
             span(1, larp_core::i18n::text("menu.mfg.about_page"), Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, MFG_ROWS.len()), Tone::Dim),
+            span(count_at, count, Tone::Dim),
         ],
     ));
     rows.push(rule());
-    for (i, &item) in MFG_ROWS.iter().enumerate() {
-        let selected = i == at;
+    // As many rows as the other pages' list, so the panel keeps their size.
+    for slot in 0..VISIBLE {
+        let Some(&item) = MFG_ROWS.get(slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, item.label(), label_tone)];
         let tag = item.tag();
@@ -2112,6 +2123,10 @@ fn show_mfg(s: &State) {
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    // The other pages' effect rows, so the panel's height matches theirs.
+    for _ in 0..EFFECT_ROWS {
+        rows.push(row(Band::Plain, Vec::new()));
     }
     let max_status = (COLUMNS - 2) as usize;
     let mut status = s.menu.note.clone().unwrap_or_else(|| {
