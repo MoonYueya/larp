@@ -1,4 +1,4 @@
-//! Frame generation between the title's presented frames, by one of two
+﻿//! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
 //! the title's (none, or one to five: 2x to 6x) and by which
@@ -92,7 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
@@ -1209,6 +1209,30 @@ impl Drop for NgxFeature {
     }
 }
 
+/// A picture's earliest time: at least half a step after the one before it,
+/// so a title frame that arrives while its predecessor's generated picture is
+/// being presented never follows it at once (two pictures in one refresh —
+/// the short pair and the long hold after it that read as a hitch).
+fn not_before(at: Instant, last: Option<Instant>, interval: Duration, each: u32) -> Instant {
+    let half_step = interval / (each.max(1) * 2 + 2);
+    last.map_or(at, |last| at.max(last + half_step))
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_never_follows_the_one_before_by_less_than_half_a_step() {
+    let t = Instant::now();
+    let interval = Duration::from_millis(40);
+    assert_eq!(not_before(t, None, interval, 1), t);
+    assert_eq!(
+        not_before(t, Some(t - Duration::from_millis(1)), interval, 1),
+        t + Duration::from_millis(9)
+    );
+    assert_eq!(not_before(t + Duration::from_millis(20), Some(t), interval, 1), t + Duration::from_millis(20));
+    // 3x: half of a third of the interval.
+    assert_eq!(not_before(t, Some(t), interval, 2), t + interval / 6);
+}
+
 /// One of our pictures to show.
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
@@ -2268,15 +2292,16 @@ pub(crate) fn present(
                         }
                     }
                     Of::Fsr(context) => {
-                        // DittoSR's generation ignores the picture without the
-                        // interface its configuration names, and moves all it is
-                        // given: it is given that picture, and the interface is
-                        // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
+                        // The interface is not part of the scene: generated from
+                        // the picture with it, it moves with the world's motion
+                        // vectors, and the frame generated between two of the
+                        // title's shows the scene where the title draws the
+                        // interface (the letterbox and the HUD). The generation
+                        // reads the colour without it, and the interface is put
+                        // back, unmoved, over its frame ([`crate::mvfg::interface`]).
+                        let bare = hudless.as_ref().filter(|h| crate::mvfg::interface_ready() && {
+                            let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                         });
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
@@ -2303,10 +2328,25 @@ pub(crate) fn present(
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                            match crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                                Ok(()) => {
+                                    static ONCE: AtomicBool = AtomicBool::new(false);
+                                    if !ONCE.swap(true, Relaxed) {
+                                        tracing::info!(
+                                            "{} frame generation: the interface is put back, unmoved, over the frame \
+                                             generated without it (first time)",
+                                            context.library().name()
+                                        );
+                                    }
+                                }
+                                Err(why) => {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!(
+                                            "{} frame generation: the interface not put back ({why})",
+                                            context.library().name()
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2496,8 +2536,108 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Adds to `shown` and `vblanks` the display's report of `images` newly shown
+/// through `refreshes` vblanks, and where one image was shown, the refreshes
+/// it stayed: 8 or more counted under 8.
+fn add_shown(shown: &mut u64, vblanks: &mut u64, holds: &mut [u64; 9], images: u32, refreshes: u32) {
+    if images == 0 {
+        return;
+    }
+    *shown += u64::from(images);
+    *vblanks += u64::from(refreshes);
+    if images == 1 {
+        holds[refreshes.min(8) as usize] += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn each_shown_picture_is_counted_with_the_refreshes_it_stayed() {
+    let (mut shown, mut vblanks, mut holds) = (0u64, 0u64, [0u64; 9]);
+    add_shown(&mut shown, &mut vblanks, &mut holds, 1, 3);
+    add_shown(&mut shown, &mut vblanks, &mut holds, 1, 2);
+    add_shown(&mut shown, &mut vblanks, &mut holds, 2, 7);
+    add_shown(&mut shown, &mut vblanks, &mut holds, 0, 5);
+    assert_eq!((shown, vblanks), (4, 12));
+    assert_eq!(holds[2], 1);
+    assert_eq!(holds[3], 1);
+    assert_eq!(holds[4], 0);
+}
+
+/// What the display itself reports of the pictures shown (`IDXGISwapChain::GetFrameStatistics`):
+/// the presents it dropped and the refreshes each picture stayed 鈥?what presents made by the
+/// pacer do not say on a fixed-refresh panel. Also the refresh period and a vblank clock, for
+/// pacing on the display's own grid.
+#[derive(Default)]
+struct Display {
+    last: Option<DXGI_FRAME_STATISTICS>,
+    /// Samples taken, and those that failed (a device being lost, a chain whose statistics are
+    /// not there).
+    samples: u64,
+    errors: u64,
+    /// QPC ticks a second, for the refresh's period.
+    frequency: i64,
+    /// Images the display reports shown, and the vblanks they were shown through.
+    shown: u64,
+    vblanks: u64,
+    /// Refreshes each newly shown picture stayed (1..=8; 8: 8 or more).
+    holds: [u64; 9],
+    /// The display's own clock: vblanks and QPC ticks sampled.
+    sync_vblanks: u64,
+    sync_ticks: i64,
+    /// The last vblank the scheduler timed (QPC ticks) and its count: the grid's phase.
+    phase: Option<(i64, u32)>,
+}
+
+impl Display {
+    fn sample(&mut self, chain: &IDXGISwapChain3) {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: our swap chain.
+        if unsafe { chain.GetFrameStatistics(&mut stats) }.is_err() {
+            self.errors += 1;
+            self.last = None;
+            return;
+        }
+        self.samples += 1;
+        if let Some(last) = self.last.take() {
+            add_shown(
+                &mut self.shown,
+                &mut self.vblanks,
+                &mut self.holds,
+                stats.PresentCount.wrapping_sub(last.PresentCount),
+                stats.PresentRefreshCount.wrapping_sub(last.PresentRefreshCount),
+            );
+            let refreshes = stats.SyncRefreshCount.wrapping_sub(last.SyncRefreshCount);
+            let ticks = stats.SyncQPCTime - last.SyncQPCTime;
+            if refreshes != 0 && ticks > 0 {
+                self.sync_vblanks += u64::from(refreshes);
+                self.sync_ticks += ticks;
+            }
+            if stats.SyncRefreshCount != 0 {
+                self.phase = Some((stats.SyncQPCTime, stats.SyncRefreshCount));
+            }
+        }
+        self.last = Some(stats);
+        if self.frequency == 0 {
+            let mut frequency = 0i64;
+            // SAFETY: plain query.
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
+            self.frequency = frequency;
+        }
+    }
+
+    /// The display's refresh a second, from the vblanks it sampled.
+    fn refresh_hz(&self) -> f64 {
+        if self.frequency <= 0 || self.sync_vblanks == 0 {
+            0.0
+        } else {
+            self.frequency as f64 * self.sync_vblanks as f64 / self.sync_ticks as f64
+        }
+    }
+}
+
 /// Presents the swap chain's current frame at interval 0: the even pace is
-/// [`pacer`]'s own (absolute times), not DXGI's wait for a refresh — a
+/// [`pacer`]'s own (absolute times), not DXGI's wait for a refresh 鈥?a
 /// blocking present measured 340 to 400 ms of GPU waiting a frame with the
 /// rest of the layer's lists behind it on the queue. Called out of
 /// [`PRESENTING`]'s lock all the same.
@@ -2521,6 +2661,10 @@ fn pacer() {
     let mut window_title = TITLE_FRAMES.load(Relaxed);
     let mut last_shown: Option<Instant> = None;
     let mut intervals: Vec<u32> = Vec::new();
+    // What the display reports of those presents (shown, dropped, refreshes each stayed).
+    let mut screen = Display::default();
+    let mut window_shown = 0u64;
+    let mut window_vblanks = 0u64;
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
@@ -2554,7 +2698,10 @@ fn pacer() {
                 continue;
             }
         }
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| {
+            let at = p.waiting.front().map(|(at, _)| *at)?;
+            Some(not_before(at, last_shown, p.interval, generated_each()))
+        });
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2582,6 +2729,7 @@ fn pacer() {
                         // behind it.
                         drop(presenting);
                         present_chain(&chain);
+                        screen.sample(&chain);
                         // The display's cadence: each time taken where the
                         // present call returned, and the title's frames it
                         // carries, reported every ~5 s while the pacer runs.
@@ -2601,6 +2749,13 @@ fn pacer() {
                             };
                             let seconds = window_started.elapsed().as_secs_f64();
                             let title = TITLE_FRAMES.load(Relaxed);
+                            // What the display made of those presents: pictures it reports shown
+                            // (the rest were dropped or replaced within a refresh), and the refreshes
+                            // each stayed on screen.
+                            let shown = screen.shown - window_shown;
+                            let vblanks = screen.vblanks - window_vblanks;
+                            let holds = std::mem::take(&mut screen.holds);
+                            let held_4_or_more: u64 = holds[4..].iter().sum();
                             tracing::info!(
                                 presents = window_presents,
                                 display_fps = window_presents as f64 / seconds,
@@ -2609,11 +2764,23 @@ fn pacer() {
                                 p95_ms = at(0.95),
                                 shortest_ms = at(0.0),
                                 longest_ms = at(1.0),
+                                shown_by_display = shown,
+                                undisplayed = u64::from(window_presents).saturating_sub(shown),
+                                refreshes_each = if shown == 0 { 0.0 } else { vblanks as f64 / shown as f64 },
+                                hold_1 = holds[1],
+                                hold_2 = holds[2],
+                                hold_3 = holds[3],
+                                held_4_or_more,
+                                refresh_hz = screen.refresh_hz(),
+                                stats_ok = screen.samples,
+                                stats_errors = screen.errors,
                                 "frame generation: the display's presents by the pacer (times between them, each where Present returned)"
                             );
                             window_started = Instant::now();
                             window_presents = 0;
                             window_title = title;
+                            window_shown = screen.shown;
+                            window_vblanks = screen.vblanks;
                             intervals.clear();
                         }
                         // The present call is over; a resize or a generator
@@ -2935,3 +3102,4 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
     }
 }
+

@@ -245,6 +245,15 @@ pub(super) fn series_s(s: &State) -> bool {
     }
 }
 
+/// Whether the menu may change `def` though an environment variable named it:
+/// frame generation and its generator are changed while the game runs (the
+/// launch-time value is where they start), unlike the settings the title
+/// cannot change safely (its upscaler's, the frame-rate cap the launcher
+/// gives).
+pub(super) fn env_overridable(def: &larp_game::settings::Setting) -> bool {
+    matches!(def.target, Target::FrameGeneration | Target::FrameGenerator)
+}
+
 /// Whether the command line fixed the console.
 pub(super) fn console_fixed() -> bool {
     super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
@@ -648,7 +657,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = page_step(page, true);
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some() && !env_overridable(s.opts[o].def)) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
@@ -2369,6 +2378,29 @@ mod locale_tests {
         );
         for key in controls {
             assert!(zh.contains(key), "zh-CN.json is missing {key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod env_override_tests {
+    use super::*;
+
+    fn setting(key: &str) -> &'static larp_game::settings::Setting {
+        larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"))
+    }
+
+    #[test]
+    fn frame_generation_and_its_generator_can_change_under_the_environment() {
+        for key in ["frame_generation", "frame_generator"] {
+            let s = setting(key);
+            assert!(s.env.is_some(), "{key} must name its variable");
+            assert!(env_overridable(s), "{key} must stay editable in the menu");
+        }
+        for key in ["frame_rate", "upscaler"] {
+            let s = setting(key);
+            assert!(s.env.is_some(), "{key} must name its variable");
+            assert!(!env_overridable(s), "{key} must stay fixed by its variable");
         }
     }
 }
