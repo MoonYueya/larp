@@ -878,7 +878,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, env_overridden: false })
                 .collect(),
             menu: Default::default(),
             manager: None,

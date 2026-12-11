@@ -12,6 +12,23 @@
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
 
+/// Why the output resolution takes effect only at the next start: the
+/// title's window and back buffers are made once, at start.
+pub const RESOLUTION_START_REASON: &str =
+    "the title makes its window and back buffers at this size once, at start";
+
+/// Why NVAPI CPU-visible VRAM takes effect only at the next start: the
+/// host's GPU upload buffers are chosen once, at device startup.
+pub const NVAPI_CVV_START_REASON: &str =
+    "host GPU upload buffers are chosen once at device startup";
+
+/// Why the upscaler and its render-size mode take effect only at the next
+/// start: a change while the title runs asks for its frame reset, which
+/// broke memory ownership on this build (the game fell to about 3 fps).
+/// Set the option in the launcher or `options.ini` and restart.
+pub const UPSCALER_START_REASON: &str =
+    "a change of upscaler or its render size while the title runs is not safe on this build; set it in the launcher or options.ini and restart";
+
 /// How a field is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -291,7 +308,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],
-        when: When::Start("the title makes its window and back buffers at this size once, at start"),
+        when: When::Start(RESOLUTION_START_REASON),
         env: Some("LARP_RESOLUTION"),
     },
     Setting {
@@ -311,17 +328,17 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing), in place of the title's own, which renders at two thirds of the output size (off). Set it in the launcher or options.ini; a change takes effect at the next start.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0)],
-        when: When::Reset,
+        when: When::Start(UPSCALER_START_REASON),
         env: Some("LARP_UPSCALER"),
     },
     Setting {
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. A change takes effect at the next start; set it in the launcher or options.ini.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -331,7 +348,7 @@ pub const SETTINGS: &[Setting] = &[
             c("performance", 0.5),
             c("ultra performance", 1.0 / 3.0),
         ],
-        when: When::Reset,
+        when: When::Start(UPSCALER_START_REASON),
         env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
@@ -447,7 +464,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
         target: Target::NvapiCvv,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("host GPU upload buffers are chosen once at device startup"),
+        when: When::Start(NVAPI_CVV_START_REASON),
         env: Some("LARP_CVV"),
     },
     Setting {
@@ -639,6 +656,121 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod env_when_tests {
+    use super::{
+        NVAPI_CVV_START_REASON, RESOLUTION_START_REASON, SETTINGS, Target, UPSCALER_START_REASON, When,
+    };
+
+    /// What F10 promises for every option fixed by an environment variable:
+    /// `now` when the layer or the title's settings manager applies a change
+    /// while the title runs, `start` when the option's only reader runs once
+    /// at start. Added when the F10 environment settings were audited.
+    const EXPECTED: &[(&str, &str, &str)] = &[
+        ("language", "LARP_LANGUAGE", "now"),
+        ("resolution", "LARP_RESOLUTION", "start"),
+        ("frame_rate", "LARP_FRAME_RATE", "now"),
+        ("upscaler", "LARP_UPSCALER", "start"),
+        ("upscaler_mode", "LARP_UPSCALER_SCALE", "start"),
+        ("upscaler_sharpening", "LARP_SHARPENING", "now"),
+        ("hud_placement", "LARP_HUD_PLACEMENT", "now"),
+        ("hud_scale", "LARP_HUD_SCALE", "now"),
+        ("exposure", "LARP_EXPOSURE", "now"),
+        ("frame_generation", "LARP_FRAME_GENERATION", "now"),
+        ("frame_generator", "LARP_FRAME_GENERATOR", "now"),
+        ("reflex", "LARP_REFLEX", "now"),
+        ("texture_detail", "LARP_TEXTURE_DETAIL", "now"),
+        ("nvapi_cvv", "LARP_CVV", "start"),
+        ("first_person", "LARP_FIRST_PERSON", "now"),
+    ];
+
+    /// Whether a change to this target reaches the running title: a field of
+    /// its block goes through its settings manager (`applying`/`asking`); one
+    /// of the layer's own options through `larp_hle::settings::ours`. These
+    /// are the targets `ours` answers; a new one must be added here and there.
+    fn applied_while_running(target: Target) -> bool {
+        target.in_block()
+            || matches!(
+                target,
+                Target::UpscalerScale
+                    | Target::Reflex
+                    | Target::Upscaler
+                    | Target::Sharpening
+                    | Target::HudPlacement
+                    | Target::HudScale
+                    | Target::Exposure
+                    | Target::FrameGeneration
+                    | Target::FrameGenerator
+                    | Target::TextureDetail
+                    | Target::NvapiCvv
+                    | Target::FirstPerson
+                    | Target::Language
+            )
+    }
+
+    #[test]
+    fn every_environment_option_is_classified_for_its_runtime_path() {
+        let env_options: Vec<&super::Setting> = SETTINGS.iter().filter(|s| s.env.is_some()).collect();
+        assert_eq!(
+            env_options.len(),
+            EXPECTED.len(),
+            "a new environment option needs a row in EXPECTED"
+        );
+        for &(key, var, expected) in EXPECTED {
+            let s = env_options
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} is no environment option"));
+            assert_eq!(s.env, Some(var), "{key} names a different variable");
+            match expected {
+                "now" | "reset" => {
+                    assert!(
+                        matches!(s.when, When::Now | When::Reset),
+                        "{key} is classified {:?}, not now/reset",
+                        s.when
+                    );
+                    assert!(
+                        applied_while_running(s.target),
+                        "{key} takes effect now but has no runtime application path ({:?})",
+                        s.target
+                    );
+                }
+                "start" => match s.when {
+                    When::Start(why) => assert!(
+                        !why.trim().is_empty(),
+                        "{key} is Start with an empty reason"
+                    ),
+                    other => panic!("{key} is classified {other:?}, not Start"),
+                },
+                other => panic!("unknown expectation {other}"),
+            }
+        }
+    }
+
+    /// The two options whose runtime change asks for the title's frame reset
+    /// are marked start-only with the reason that matters to the player: set
+    /// it in the launcher or options.ini and restart.
+    #[test]
+    fn the_upscaler_and_its_mode_say_to_restart() {
+        for key in ["upscaler", "upscaler_mode"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("the option exists");
+            assert_eq!(s.when, When::Start(UPSCALER_START_REASON), "{key}");
+            assert!(
+                UPSCALER_START_REASON.contains("launcher") && UPSCALER_START_REASON.contains("restart"),
+                "the reason tells the player where to set it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_reasons_are_present_and_specific() {
+        let resolution = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert_eq!(resolution.when, When::Start(RESOLUTION_START_REASON));
+        let cvv = SETTINGS.iter().find(|s| s.key == "nvapi_cvv").unwrap();
+        assert_eq!(cvv.when, When::Start(NVAPI_CVV_START_REASON));
+    }
+}
 
 #[cfg(test)]
 mod renamed_tests {

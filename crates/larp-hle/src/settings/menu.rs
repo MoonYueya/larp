@@ -246,12 +246,14 @@ pub(super) fn series_s(s: &State) -> bool {
 }
 
 /// Whether the menu may change `def` though an environment variable named it:
-/// frame generation and its generator are changed while the game runs (the
-/// launch-time value is where they start), unlike the settings the title
-/// cannot change safely (its upscaler's, the frame-rate cap the launcher
-/// gives).
-pub(super) fn env_overridable(def: &larp_game::settings::Setting) -> bool {
-    matches!(def.target, Target::FrameGeneration | Target::FrameGenerator)
+/// a change applies while the title runs for an option that goes at once
+/// (`When::Now`) or by the title's supported frame reset (`When::Reset`), as
+/// the layer's own `ours` or the title's settings manager takes it. Options
+/// whose only reader runs once, at start (`When::Start`), stay fixed: a file
+/// value changed here would be overridden by the same variable next start,
+/// so F10 would offer a change that never lands.
+pub(super) fn env_overridable(def: &larp_game::settings::Setting, when: When) -> bool {
+    !matches!(def.when, When::Start(_)) && matches!(when, When::Now | When::Reset)
 }
 
 /// Whether the command line fixed the console.
@@ -657,7 +659,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = page_step(page, true);
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some() && !env_overridable(s.opts[o].def)) {
+        match s.opts[o].def.env.filter(|_| {
+            s.opts[o].env.is_some() && !env_overridable(s.opts[o].def, s.opts[o].when(s.live))
+        }) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
@@ -916,7 +920,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = opt.when(s.live);
+    if opt.env.is_some() && env_overridable(def, when) {
+        // The menu's value is right for this run: `written` must hand it to
+        // the title, not the variable's value, or the next apply would undo
+        // the change. The next start reads the variable again.
+        opt.env_overridden = true;
+    }
+    let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -2229,7 +2240,11 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
+        // An environment variable that F10 cannot override keeps its own
+        // value and tag; one it may (the change applies while running) shows
+        // the value this run's change made.
+        let fixed = opt.env.as_ref().filter(|_| !env_overridable(opt.def, opt.when(s.live)));
+        match (fixed, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(
@@ -2281,27 +2296,41 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when_localized(when), tone, running)
+        Some(o) => {
+            let when = o.when(s.live);
+            match (&o.env, o.def.env) {
+                (Some((text, _)), Some(var)) if !env_overridable(o.def, when) => {
+                    let key = if matches!(when, When::Start(_)) {
+                        "menu.effect.env_start"
+                    } else {
+                        "menu.effect.env"
+                    };
+                    (
+                        larp_core::i18n::format(key, &[&var, text]),
+                        Tone::Fixed,
+                        String::new(),
+                    )
+                }
+                (Some((text, _)), Some(var)) => (
+                    larp_core::i18n::format("menu.effect.env_now", &[&var, text]),
+                    Tone::Fixed,
+                    String::new(),
+                ),
+                _ => {
+                    let tone = if matches!(when, When::Now | When::Reset) {
+                        Tone::Now
+                    } else {
+                        Tone::Later
+                    };
+                    let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                        larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
+                    } else {
+                        super::ours_status(o.def.target)
+                    };
+                    (file::when_localized(when), tone, running)
+                }
             }
-        },
+        }
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -2457,18 +2486,71 @@ mod env_override_tests {
         larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"))
     }
 
+    /// An option the environment named is editable in F10 only where the
+    /// change lands while the title runs; a start-only option stays fixed,
+    /// since the same variable would override the file again next start.
     #[test]
-    fn frame_generation_and_its_generator_can_change_under_the_environment() {
-        for key in ["frame_generation", "frame_generator"] {
+    fn an_environment_option_is_editable_only_where_the_change_applies_now() {
+        for key in [
+            "language",
+            "frame_rate",
+            "upscaler_sharpening",
+            "hud_placement",
+            "hud_scale",
+            "exposure",
+            "frame_generation",
+            "frame_generator",
+            "reflex",
+            "texture_detail",
+            "first_person",
+        ] {
             let s = setting(key);
             assert!(s.env.is_some(), "{key} must name its variable");
-            assert!(env_overridable(s), "{key} must stay editable in the menu");
+            assert!(env_overridable(s, When::Now), "{key} applies while the title runs");
         }
-        for key in ["frame_rate", "upscaler"] {
+        for key in ["resolution", "upscaler", "upscaler_mode", "nvapi_cvv"] {
             let s = setting(key);
             assert!(s.env.is_some(), "{key} must name its variable");
-            assert!(!env_overridable(s), "{key} must stay fixed by its variable");
+            assert!(!env_overridable(s, When::Now), "{key} must stay fixed by its variable");
+            assert!(!env_overridable(s, When::Start("x")), "{key}");
         }
+        // The runtime path can be missing even for a Now option: the title's
+        // settings manager not hooked, or the experimental HUD reset absent.
+        assert!(!env_overridable(setting("frame_rate"), When::Start("no hook")));
+        assert!(!env_overridable(setting("hud_placement"), When::Start("no reset")));
+        assert!(env_overridable(setting("hud_placement"), When::Reset));
+    }
+
+    /// A variable's value must not win back the title's next apply: after the
+    /// menu changes an option the variable named, this run writes the menu's
+    /// value. The variable fixes the file again only at the next start.
+    #[test]
+    fn a_menu_change_to_a_variable_bound_option_is_what_this_run_writes() {
+        let def = setting("frame_rate");
+        let dir = std::env::temp_dir().join(format!("larp-env-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = super::super::State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![super::super::Opt {
+                def,
+                wanted: Some(0),
+                running: Some(0),
+                queued: None,
+                title: None,
+                env: Some(("LARP_FRAME_RATE".to_owned(), 30.0)),
+                env_overridden: false,
+            }],
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        assert_eq!(s.opts[0].written(), Some(30.0), "the variable fixes 30");
+        // 60 frames a second, while the variable says 30.
+        change(&mut s, 0, Some(2));
+        assert!(s.opts[0].env_overridden);
+        assert_eq!(s.opts[0].written(), Some(60.0));
     }
 }
 

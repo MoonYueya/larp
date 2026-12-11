@@ -2,7 +2,10 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{
+    NVAPI_CVV_START_REASON, Page, RESOLUTION_START_REASON, SETTINGS, Setting, UPSCALER_START_REASON,
+    When,
+};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -174,10 +177,11 @@ pub(super) fn when_localized(when: When) -> String {
 
 fn localize_start_reason(why: &str) -> &str {
     let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        RESOLUTION_START_REASON => "setting.start_reason.resolution",
+        NVAPI_CVV_START_REASON => "setting.start_reason.cvv",
+        UPSCALER_START_REASON => "setting.start_reason.upscaler_next_start",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        super::UPSCALER_RUNTIME_RESET_UNSAFE => "setting.start_reason.upscaler_runtime_reset_unsafe",
+        super::HUD_RESET_UNAVAILABLE => "setting.start_reason.hud_reset_unavailable",
         _ => return why,
     };
     larp_core::i18n::text(key)

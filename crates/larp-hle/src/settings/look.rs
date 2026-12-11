@@ -237,7 +237,12 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o)
+            if s.opts[o].env.is_none()
+                || menu::env_overridable(s.opts[o].def, s.opts[o].when(s.live)) =>
+        {
+            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -305,7 +310,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             for item in &list {
                 if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
+                    && (s.opts[o].env.is_none()
+                        || menu::env_overridable(s.opts[o].def, s.opts[o].when(s.live)))
                 {
                     menu::change(s, o, None);
                 }
@@ -442,7 +448,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Opt(o)) => match s.opts[o]
                 .def
                 .env
-                .filter(|_| s.opts[o].env.is_some() && !menu::env_overridable(s.opts[o].def))
+                .filter(|_| {
+                    s.opts[o].env.is_some()
+                        && !menu::env_overridable(s.opts[o].def, s.opts[o].when(s.live))
+                })
             {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -673,7 +682,11 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
+                    let fixed = opt
+                        .env
+                        .as_ref()
+                        .filter(|_| !menu::env_overridable(opt.def, opt.when(s.live)));
+                    match fixed {
                         Some((text, _)) => Line::Row {
                             label,
                             value: text.clone(),
@@ -829,10 +842,20 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
+            let when = opt.when(s.live);
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+                (Some((text, _)), Some(var)) if !menu::env_overridable(opt.def, when) => {
+                    let key = if matches!(when, When::Start(_)) {
+                        "menu.effect.env_start"
+                    } else {
+                        "menu.effect.env"
+                    };
+                    notes.push(larp_core::i18n::format(key, &[&var, text]));
+                }
+                (Some((text, _)), Some(var)) => {
+                    notes.push(larp_core::i18n::format("menu.effect.env_now", &[&var, text]));
+                }
                 _ => {
-                    let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
                     let running = if opt.wanted != opt.running && !soon {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
@@ -843,7 +866,7 @@ fn view(s: &State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if opt.env.is_none() || menu::env_overridable(opt.def, when) {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));

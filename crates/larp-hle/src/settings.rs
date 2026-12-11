@@ -59,15 +59,24 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The menu changed the option though a variable named it, and the
+    /// change applies while the title runs: this run writes what the menu
+    /// says, not the variable's value (which fixes the next start again).
+    env_overridden: bool,
 }
 
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        if let Some(e) = &self.env {
+            if !self.env_overridden {
+                return Some(e.1);
+            }
+            // The menu's value, this run: the title's manager may not have
+            // applied it yet, so `running` still holds the older one.
+            return self.wanted.map(|i| self.def.choices[i].value);
+        }
+        self.running.map(|i| self.def.choices[i].value)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -76,7 +85,6 @@ impl Opt {
         when_for(
             self.def,
             live,
-            larp_gpu::dlss::live(),
             larp_gpu::hud_layout::virtual_hud(),
             larp_gpu::hud_layout::live(),
         )
@@ -131,38 +139,28 @@ impl Opt {
     }
 }
 
-/// Why the layer's own frame-reset options wait for the next start once the
-/// title runs. The reset is the title's, asked for from the render thread's
-/// frame begin ([`larp_gpu::dlss`] `render_frame_begins`); in this build it
-/// has left the write-combined heap's bookkeeping reading title memory the
-/// GPU owns (`larp_gpu::regions` stale reads) and the card over its budget,
-/// and the frame rate never recovered. A change made here at start is still
-/// taken at boot.
-const UPSCALER_RUNTIME_RESET_UNSAFE: &str =
-    "a change of upscaler or its render size while the title runs waits for the next start: the title's frame reset is not safe on this build";
+/// Why the layer's own HUD placement and scale wait for the next start once
+/// the title runs: the experimental HUD frame reset that would apply them
+/// while running is not there.
+pub(super) const HUD_RESET_UNAVAILABLE: &str =
+    "the experimental HUD frame reset is unavailable";
 
 /// [`Opt::when`], with the switches it reads passed in (for the test).
-fn when_for(def: &Setting, live: bool, upscaler_live: bool, hud_virtual: bool, hud_live: bool) -> When {
+fn when_for(def: &Setting, live: bool, hud_virtual: bool, hud_live: bool) -> When {
     match def.when {
         _ if matches!(def.target, Target::HudPlacement | Target::HudScale) && hud_virtual => {
             if hud_live {
                 When::Reset
             } else {
-                When::Start("the experimental HUD frame reset is unavailable")
+                When::Start(HUD_RESET_UNAVAILABLE)
             }
         }
         When::Now | When::Reset if !live && def.target.in_block() => {
             When::Start("no hook of the condition of the settings manager's update")
         }
-        // One of the layer's own options: its reset is asked for by us, and
-        // it is the one that broke the heap's bookkeeping at runtime.
-        When::Reset if matches!(def.target, Target::Upscaler | Target::UpscalerScale) => {
-            if upscaler_live {
-                When::Start(UPSCALER_RUNTIME_RESET_UNSAFE)
-            } else {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
-            }
-        }
+        // The upscaler and its mode are `When::Start` in the table itself: a
+        // change while the title runs would ask for its frame reset, which
+        // broke memory ownership on this build. Nothing is deferred here.
         w => w,
     }
 }
@@ -661,6 +659,7 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            env_overridden: false,
         })
         .collect();
     for line in file.strays() {
@@ -1012,7 +1011,11 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
+                if o.def.env == Some("LARP_FRAME_RATE")
+                    && o.env.is_some()
+                    && !o.env_overridden
+                    && was != v
+                {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
@@ -1153,11 +1156,13 @@ fn thread() -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
+    use larp_game::settings::{
+        BLOCK_SIZE, SETTINGS, Setting, Target, UPSCALER_START_REASON, When, size_of,
+    };
 
     use super::{
-        Opt, Pick, State, UPSCALER_RUNTIME_RESET_UNSAFE, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
-        when_for,
+        HUD_RESET_UNAVAILABLE, Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu,
+        parse, put, state, when_for,
     };
 
     #[test]
@@ -1216,6 +1221,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    env_overridden: false,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -1302,35 +1308,64 @@ mod tests {
         assert_eq!(upscaler_from_env("junk"), None);
     }
 
-    /// The two options whose runtime change asks the title for its frame reset
-    /// wait for the next start instead once the title runs (`when_for`): the
-    /// reset is what broke the heap's bookkeeping at runtime. At most-once
-    /// options keep their semantics, and an upscaler that cannot answer still
-    /// says why.
+    /// The two options whose runtime change would ask the title for its frame
+    /// reset are start-only in the table: the reset broke memory ownership on
+    /// this build. `when_for` keeps them there for every runtime state.
     #[test]
-    fn the_upscaler_and_its_mode_are_deferred_to_the_next_start_while_running() {
+    fn the_upscaler_and_its_mode_wait_for_the_next_start() {
         for target in [Target::Upscaler, Target::UpscalerScale] {
             let def = SETTINGS.iter().find(|s| s.target == target).expect("the option exists");
-            assert_eq!(def.when, When::Reset);
-            // The title runs and an upscaler answers: no runtime frame reset.
-            assert_eq!(when_for(def, true, true, false, false), When::Start(UPSCALER_RUNTIME_RESET_UNSAFE));
-            // One that cannot answer: why it waits.
-            assert!(matches!(
-                when_for(def, true, false, false, false),
-                When::Start(why) if why.contains("neither DLSS nor FSR")
-            ));
-            // Before the title runs, a change already waits for the start.
-            assert!(matches!(when_for(def, false, true, false, false), When::Start(_)));
+            assert_eq!(def.when, When::Start(UPSCALER_START_REASON));
+            for live in [false, true] {
+                assert_eq!(
+                    when_for(def, live, false, false),
+                    When::Start(UPSCALER_START_REASON),
+                    "{target:?}, live {live}"
+                );
+            }
         }
         // At-once, in-run options are untouched.
         let sharpening = SETTINGS.iter().find(|s| s.target == Target::Sharpening).expect("the option exists");
         assert_eq!(sharpening.when, When::Now);
-        assert_eq!(when_for(sharpening, true, true, false, false), When::Now);
+        assert_eq!(when_for(sharpening, true, false, false), When::Now);
         // The title's own restart fields keep the title's supported path.
         let quality = SETTINGS
             .iter()
             .find(|s| s.when == When::Reset && s.target.in_block())
             .expect("a title field of the restart list exists");
-        assert_eq!(when_for(quality, true, true, false, false), When::Reset);
+        assert_eq!(when_for(quality, true, false, false), When::Reset);
+    }
+
+    /// The HUD options apply at once unless the experimental virtual HUD is
+    /// there; when its reset is missing they say exactly why they wait.
+    #[test]
+    fn the_hud_options_say_why_they_wait() {
+        for target in [Target::HudPlacement, Target::HudScale] {
+            let def = SETTINGS.iter().find(|s| s.target == target).expect("the option exists");
+            assert_eq!(def.when, When::Now);
+            assert_eq!(when_for(def, true, false, false), When::Now);
+            assert_eq!(when_for(def, true, true, true), When::Reset);
+            assert_eq!(when_for(def, true, true, false), When::Start(HUD_RESET_UNAVAILABLE));
+        }
+    }
+
+    /// Every environment option keeps the table's classification while the
+    /// title runs: no env option that is `Now`/`Reset` is silently degraded to
+    /// `Start`, and no start-only option is promised as immediate.
+    #[test]
+    fn no_environment_option_is_degraded_while_running() {
+        for def in SETTINGS.iter().filter(|s| s.env.is_some()) {
+            match def.when {
+                When::Now | When::Reset => {
+                    assert_eq!(when_for(def, true, false, false), def.when, "{}", def.key)
+                }
+                When::Start(why) => assert_eq!(
+                    when_for(def, true, false, false),
+                    When::Start(why),
+                    "{}",
+                    def.key
+                ),
+            }
+        }
     }
 }
