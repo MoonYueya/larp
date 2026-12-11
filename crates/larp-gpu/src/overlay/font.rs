@@ -394,7 +394,12 @@ mod windows_gdi {
 
             let mut extent = GdiSize { cx: 0, cy: 0 };
             GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
-            let x = ((width_px as i32 - extent.cx) / 2).max(0);
+            // Written at the cell's left edge, not centred in it: the
+            // overlay's own glyphs take one column of inset at scale 1, and
+            // a full-width glyph centred in its double cell started about
+            // four pixels further right, which left the columns of text
+            // that mix scripts ("默认 (centered)" beside "dlss") ragged.
+            let x = (height_px as i32 / 18).max(1);
             let y = ((height_px as i32 - extent.cy) / 2).max(0);
             TextOutW(dc, x, y, units.as_ptr(), count);
             GdiFlush();
@@ -422,5 +427,24 @@ mod windows_gdi {
         }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rasterize_unicode;
+
+    /// A full-width glyph begins at its cell's left edge (one pixel in, as
+    /// the hand-drawn half-width glyphs do): centring it left the columns of
+    /// text that mix scripts ragged.
+    #[test]
+    fn a_full_width_glyph_begins_at_its_cells_left_edge() {
+        // None off Windows, or without GDI: nothing to check there.
+        let Some(mask) = rasterize_unicode('默', 24, 18, false) else { return };
+        let first = (0..24).find(|&x| (0..18).any(|y| mask[y * 24 + x] > 0));
+        assert!(
+            first.is_some_and(|x| x <= 3),
+            "first ink column: {first:?}"
+        );
     }
 }

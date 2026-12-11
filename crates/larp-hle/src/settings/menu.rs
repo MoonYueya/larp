@@ -89,7 +89,9 @@ const COLUMNS: u16 = 76;
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+/// The right column's tags end against this column ([`COLUMNS`] less two
+/// clear): a tag's left edge moves with its length, its right edge does not.
+const WHEN_RIGHT: u16 = COLUMNS - 2;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
@@ -1016,6 +1018,26 @@ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
+/// The column a tag begins at, its last one against [`WHEN_RIGHT`]: tags of
+/// different lengths (or scripts) line up on the right.
+fn when_at(text: &str) -> u16 {
+    WHEN_RIGHT.saturating_sub(larp_core::i18n::display_width(text) as u16)
+}
+
+/// `text` in the right column, left out when the row's value would run into
+/// it: a long value keeps every column it needs.
+fn tag_span(spans: &mut Vec<Span>, text: &str, tone: Tone) {
+    let column = when_at(text);
+    let value_end = spans
+        .iter()
+        .filter(|sp| sp.column == VALUE_AT)
+        .map(|sp| VALUE_AT + larp_core::i18n::display_width(&sp.text) as u16)
+        .max();
+    if value_end.is_none_or(|end| end + 1 <= column) {
+        spans.push(span(column, text, tone));
+    }
+}
+
 fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
 }
@@ -1937,17 +1959,17 @@ fn show_controls(s: &State) {
                 larp_core::i18n::text("menu.controls.press_key"),
                 Tone::Later,
             ));
-            spans.push(span(WHEN_AT, tag_text("listening"), Tone::Later));
+            tag_span(&mut spans, tag_text("listening"), Tone::Later);
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+            tag_span(&mut spans, tag_text(tag), tag_tone);
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+            tag_span(&mut spans, tag_text(tag), tag_tone);
         }
         rows.push(row(
             if selected {
@@ -2118,10 +2140,10 @@ fn show_mfg(s: &State) {
                 format!("< {} >", item.choice_text(e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+            tag_span(&mut spans, tag_text(tag), tag_tone);
         } else {
             spans.push(span(VALUE_AT, item.value(&mfg), Tone::Value));
-            spans.push(span(WHEN_AT, tag_text(tag), tag_tone));
+            tag_span(&mut spans, tag_text(tag), tag_tone);
         }
         rows.push(row(
             if selected { Band::Selected } else { Band::Plain },
@@ -2227,13 +2249,14 @@ fn show_classic(s: &State) {
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
+            let mut spans = vec![
+                span(LABEL_AT, larp_core::i18n::text(label), tone),
+                span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+            ];
+            tag_span(&mut spans, larp_core::i18n::text(when), Tone::Now);
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
-                vec![
-                    span(LABEL_AT, larp_core::i18n::text(label), tone),
-                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
-                ],
+                spans,
             ));
             continue;
         }
@@ -2244,14 +2267,10 @@ fn show_classic(s: &State) {
         // value and tag; one it may (the change applies while running) shows
         // the value this run's change made.
         let fixed = opt.env.as_ref().filter(|_| !env_overridable(opt.def, opt.when(s.live)));
-        match (fixed, s.menu.edit.filter(|_| selected)) {
+        let tag = match (fixed, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    larp_core::i18n::text("menu.when.env"),
-                    Tone::Fixed,
-                ));
+                (larp_core::i18n::text("menu.when.env"), Tone::Fixed)
             }
             (None, Some(e)) => {
                 spans.push(span(
@@ -2259,19 +2278,14 @@ fn show_classic(s: &State) {
                     format!("< {} >", opt.display_text(pick(e))),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                when_text(opt.when(s.live))
             }
             (None, None) => {
                 spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                when_text(opt.when(s.live))
             }
-        }
-        // A value longer than its column: the when-column gives way to it.
-        if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
-            spans.retain(|sp| sp.column != WHEN_AT);
-        }
+        };
+        tag_span(&mut spans, tag.0, tag.1);
         rows.push(row(
             if selected {
                 Band::Selected
@@ -2366,6 +2380,7 @@ fn show_classic(s: &State) {
 
 #[cfg(test)]
 mod locale_tests {
+    use super::{VALUE_AT, WHEN_RIGHT, when_at};
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -2474,6 +2489,46 @@ mod locale_tests {
                 value < 26,
                 "{locale}: default ({name}) is {value} columns; the value column is 26"
             );
+        }
+    }
+
+    /// Every tag of the right column ends at the same column, whatever its
+    /// length or script, and stays clear of the value column.
+    #[test]
+    fn every_when_tag_ends_at_the_same_right_edge() {
+        for text in [
+            "now",
+            "now, resets",
+            "next start",
+            "立即生效",
+            "立即生效(重置)",
+            "сразу, сброс",
+        ] {
+            let at = when_at(text);
+            assert_eq!(
+                at + larp_core::i18n::display_width(text) as u16,
+                WHEN_RIGHT,
+                "{text}"
+            );
+            assert!(at >= VALUE_AT + 8, "{text} starts at {at}");
+        }
+    }
+
+    /// The panel's tags in every locale share that right edge, and none is
+    /// left of the value column.
+    #[test]
+    fn the_when_tags_of_every_locale_share_the_right_edge() {
+        for locale in ["en.json", "zh-CN.json", "zh-TW.json", "de.json", "es.json", "fr.json", "it.json", "pl.json", "pt-BR.json", "ru.json", "tr.json"] {
+            for key in ["menu.when.now", "menu.when.reset", "menu.when.start", "menu.when.env"] {
+                let text = message_text(locale, key).unwrap_or_else(|| panic!("{locale}: no {key}"));
+                let at = when_at(&text);
+                assert_eq!(
+                    at + larp_core::i18n::display_width(&text) as u16,
+                    WHEN_RIGHT,
+                    "{locale} {key}: {text}"
+                );
+                assert!(at >= VALUE_AT + 8, "{locale} {key}: {text} starts at {at}");
+            }
         }
     }
 }
