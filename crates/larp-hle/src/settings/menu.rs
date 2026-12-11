@@ -1096,7 +1096,9 @@ struct TabLayout {
 fn tab_layout(title_end: u16, widths: &[u16]) -> TabLayout {
     let gaps = widths.len().saturating_sub(1) as u16;
     let total: u16 = widths.iter().sum();
-    for gap in (0..=TAB_GAP).rev() {
+    // One column is the least between two tabs: the renderer clips a span to
+    // one column short of the next, so touching spans would end in "..".
+    for gap in (1..=TAB_GAP).rev() {
         let span = total + gap * gaps;
         if span <= WHEN_RIGHT && WHEN_RIGHT - span > title_end {
             return TabLayout {
@@ -1114,6 +1116,7 @@ fn tab_layout(title_end: u16, widths: &[u16]) -> TabLayout {
             .checked_div(gaps)
             .unwrap_or(0)
             .min(TAB_GAP)
+            .max(1)
     };
     TabLayout {
         own_row: true,
@@ -2628,6 +2631,7 @@ mod locale_tests {
             let title_end = TEXT_AT + 2 * larp_core::i18n::display_width(&title) as u16;
             assert!(title_end < COLUMNS, "{locale}: the title ends at {title_end}");
             let layout = tab_layout(title_end, &widths);
+            assert!(layout.gap >= 1, "{locale}: no gap would clip the tabs to \"..\"");
             let gaps = widths.len() as u16 - 1;
             let end = layout.start + widths.iter().sum::<u16>() + layout.gap * gaps;
             assert!(
