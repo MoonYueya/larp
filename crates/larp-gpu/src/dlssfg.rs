@@ -2312,10 +2312,19 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // The interface is not part of the scene: generated from
+                        // the picture with it, it moves with the world's motion
+                        // vectors. The generation reads the colour without it,
+                        // and the interface is put back, unmoved, over the
+                        // generated frames (`crate::mvfg::interface`).
+                        let bare = hudless.as_ref().filter(|h| crate::mvfg::interface_ready() && {
+                            let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2326,6 +2335,32 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare) {
+                            match crate::mvfg::interface(
+                                list,
+                                &pictures.kept,
+                                bare,
+                                &pictures.generated,
+                                size,
+                                format,
+                            ) {
+                                Ok(()) => {
+                                    static ONCE: AtomicBool = AtomicBool::new(false);
+                                    if !ONCE.swap(true, Relaxed) {
+                                        tracing::info!(
+                                            "MVFG frame generation: the interface is put back, unmoved, over \
+                                             the frames generated without it (first time)"
+                                        );
+                                    }
+                                }
+                                Err(why) => {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
