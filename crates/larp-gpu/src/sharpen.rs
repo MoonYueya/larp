@@ -219,6 +219,57 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
+/// Compiles the pass's pipelines on a thread of its own when DLSS answers at
+/// start, so the first frame that asks for a strength (the F10 menu's
+/// sharpening, raised from off) does not compile them inside the title's
+/// frame. Called while the hooks are placed, before the title runs: the host
+/// is made when the title creates its device, so the thread waits for it a
+/// bounded while first. Nothing happens when no PC upscaler is wanted
+/// (`LARP_UPSCALER=off`): FSR sharpens by its own.
+pub fn warm() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Relaxed) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let spawned = std::thread::Builder::new().name("nis warm".to_owned()).spawn(move || {
+        // The title makes the host after the hooks are placed; half a minute
+        // is far past its device creation.
+        let device = (0..600).find_map(|_| match crate::host::host() {
+            Some(host) => Some(host.device.clone()),
+            None => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                None
+            }
+        });
+        let Some(device) = device else {
+            tracing::debug!("sharpening: no host to warm NVIDIA Image Scaling's passes on");
+            return;
+        };
+        let Some(pass) = pass(&device) else { return };
+        let mut missed = Vec::new();
+        for hdr in [false, true] {
+            if pass.pipeline(&device, hdr).is_none() {
+                missed.push(if hdr { "linear HDR" } else { "SDR" });
+            }
+        }
+        if missed.is_empty() {
+            tracing::info!(
+                ms = began.elapsed().as_millis() as u64,
+                "sharpening: NVIDIA Image Scaling's passes warmed on a thread of their own, before the first is asked for"
+            );
+        } else {
+            tracing::warn!(
+                passes = missed.join(", "),
+                "sharpening: NVIDIA Image Scaling's passes could not be warmed; the first frame that asks compiles them"
+            );
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "sharpening: no thread to warm NVIDIA Image Scaling's passes on");
+    }
+}
+
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;

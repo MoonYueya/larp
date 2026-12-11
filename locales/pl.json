@@ -534,6 +534,7 @@
         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
+        "setting.start_reason.upscaler_runtime_reset_unsafe": "zmiana upscalera lub jego rozmiaru renderowania w trakcie gry zadziała przy następnym uruchomieniu: reset klatki nie jest bezpieczny w tej kompilacji",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",
         "setting.subsurface_scatter_quality.label": "Rozpraszanie podpowierzchniowe",
         "setting.sync_interval.about": "Liczba odświeżeń ekranu na klatkę; ustala liczbę klatek tylko wtedy, gdy limit klatek wynosi 0.",

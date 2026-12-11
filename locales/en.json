@@ -535,6 +535,7 @@
         "setting.start_reason.no_update_hook": "no hook of the condition of the settings manager's update",
         "setting.start_reason.no_upscaler_or_reset": "neither DLSS nor FSR is there, or no hook of the title's frame reset",
         "setting.start_reason.resolution": "the title makes its window and back buffers at this size once, at start",
+        "setting.start_reason.upscaler_runtime_reset_unsafe": "a change of upscaler or its render size while the title runs waits for the next start: the title's frame reset is not safe on this build",
         "setting.subsurface_scatter_quality.about": "Quality of subsurface scattering (skin and the like).",
         "setting.subsurface_scatter_quality.label": "Subsurface scattering",
         "setting.sync_interval.about": "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",

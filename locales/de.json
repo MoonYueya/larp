@@ -538,6 +538,7 @@
         "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",
         "setting.start_reason.no_upscaler_or_reset": "weder DLSS noch FSR aktiv, oder kein Hook für den Frame-Reset",
         "setting.start_reason.resolution": "der Titel erstellt Fenster und Backbuffer einmalig beim Start in dieser Größe",
+        "setting.start_reason.upscaler_runtime_reset_unsafe": "eine Änderung des Upscalers oder seiner Renderauflösung bei laufendem Spiel greift erst beim nächsten Start: der Frame-Reset des Spiels ist in diesem Build nicht sicher",
         "setting.subsurface_scatter_quality.about": "Qualität der Subsurface Scattering (Haut usw.).",
         "setting.subsurface_scatter_quality.label": "Subsurface Scattering",
         "setting.sync_interval.about": "Bildschirm-Refreshes pro Frame; wirkt nur bei FPS-Limit 0.",

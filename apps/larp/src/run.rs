@@ -504,6 +504,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
+    let mut dlss_ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
     for (upscaler, name, prepared) in [
         (dlss::DLSS, "DLSS", dlss::prepare()),
@@ -514,6 +515,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;
+                dlss_ready |= upscaler == dlss::DLSS;
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
@@ -539,6 +541,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
+        }
+        // Sharpening's pass rides on DLSS's dispatch: compiling it now keeps
+        // the first change of it in F10 off the title's thread.
+        if dlss_ready {
+            larp_hle::sharpen::warm();
         }
     }
     Ok(())
