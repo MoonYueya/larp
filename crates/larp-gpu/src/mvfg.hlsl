@@ -9,7 +9,10 @@
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
-// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
+// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface);
+// 8 the title's letterbox rows (whole rows of opaque black: the cinematic bars, the same rows crate::planes
+// carries out to the sides of the interface plane), which 7 stamps over every generated frame; 9 the interface's
+// alpha alone (crate::mvfg::ui), for Streamline's UI recomposition.
 
 cbuffer Constants : register(b0)
 {
@@ -47,7 +50,12 @@ Texture2D<float4> mvA : register(t5);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
+#if PASS == 9
+RWTexture2D<float> uiOut : register(u9); // one channel: the interface's alpha (`sl::kBufferTypeUIAlpha`)
+#else
 RWTexture2D<float4> outImg : register(u9);
+#endif
+RWBuffer<uint> rowMax : register(u10); // per row: this pass's stamp (high bits) and the row's brightest texel
 SamplerState linearClamp : register(s0);
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
@@ -483,7 +491,9 @@ bool near_edge(bool inA_, int2 q, float zP)
 #elif PASS == 7 // ---------------- interface: the title's interface over a generated frame ----------------
 // (crate::mvfg::interface) frameA the title's picture, frameB the same without its interface (crate::hudless): the
 // generated frame was made from pictures without it, so where the two differ the interface is put back from the
-// picture, unmoved, in proportion to the difference (its edges and translucent parts partly).
+// picture, unmoved, in proportion to the difference (its edges and translucent parts partly). Whole rows of the
+// title's picture that are black (pass 8's keys) are put back whole, not in proportion: a cinematic's letterbox
+// bars have nothing of the scene in them, and there the interpolation is only ever sampling across the bar.
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -495,8 +505,53 @@ bool near_edge(bool inA_, int2 q, float zP)
     float w = max(d.r, max(d.g, d.b));
     if ((flags & F_HDR) != 0u)
         w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
-    w = saturate(w * 64.0);
+    const uint row = rowMax[p.y];
+    const bool bar = (row >> 8) == pad0 && (row & 0xffu) <= 8u;
+    w = bar ? 1.0 : saturate(w * 64.0);
     if (w > 0.0)
         outImg[p] = lerp(outImg[p], shown, w);
+}
+#elif PASS == 9 // ---------------- UI alpha: the interface's opacity for DLSS-G's UI recomposition ----------------
+// (crate::mvfg::ui) frameA the title's picture, frameB the same without its interface (crate::hudless): the
+// interface's alpha, 1 wherever the two differ, in proportion to the difference at its edges, and whole rows of
+// the title's picture that are black (pass 8's keys: a cinematic's letterbox bars). Tagged with the frame for
+// Streamline (`sl::kBufferTypeUIAlpha`), the generator recomposes the interface over its frames unmoved instead
+// of letting it move with the scene's motion vectors.
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (p.x >= int(osz.x) || p.y >= int(osz.y))
+        return;
+    const float4 shown = frameA.Load(int3(p, 0));
+    const float3 bare = frameB.Load(int3(p, 0)).rgb;
+    const float3 d = abs(shown.rgb - bare);
+    float w = max(d.r, max(d.g, d.b));
+    if ((flags & F_HDR) != 0u)
+        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+    const uint row = rowMax[p.y];
+    const bool bar = (row >> 8) == pad0 && (row & 0xffu) <= 8u;
+    w = bar ? 1.0 : saturate(w * 64.0);
+    uiOut[p] = w;
+}
+#elif PASS == 8 // ---------------- bars: each row's brightest texel (a cinematic's letterbox rows are black) ----------------
+// (crate::mvfg::interface) The title's picture into (stamp << 8 | brightest texel) per row. A row whose brightest
+// texel is at most 8/255 is an opaque black row - the cinematic letterbox bar, the same test crate::planes makes
+// for the interface plane's bars (max RGB <= 0.03) - and pass 7 stamps the title's row over every generated frame.
+// The stamp says the value is this call's: a row no thread wrote this call still holds an older stamp and is not
+// a bar. 16 columns a thread: a row's maximum over tiles, not one interlocked write a pixel.
+[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.y >= osz.y)
+        return;
+    const uint x0 = id.x * 16u;
+    if (x0 >= osz.x)
+        return;
+    uint m = 0;
+    for (uint k = 0; k < 16u && x0 + k < osz.x; ++k)
+    {
+        const float4 c = frameA.Load(int3(int(x0 + k), int(id.y), 0));
+        m = max(m, uint(saturate(max(c.r, max(c.g, c.b))) * 255.0 + 0.5));
+    }
+    InterlockedMax(rowMax[id.y], ((pad0 & 0xFFFFFFu) << 8) | m);
 }
 #endif

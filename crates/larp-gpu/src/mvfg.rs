@@ -18,7 +18,8 @@
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
-//! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
+//! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures, and
+//! stamps the title's cinematic letterbox rows (whole rows that are opaque black) over them whole.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -37,8 +38,8 @@ pub(crate) const MOST: u32 = 5;
 const LEVELS: usize = 6;
 
 /// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
-/// u9 (the output).
-const TABLE: u32 = 16;
+/// u9 (the output), u10 (the interface put-back's row keys).
+const TABLE: u32 = 17;
 const SRVS: u32 = 6;
 
 /// Tables in our heap, used as a ring: each lasts until its list has run.
@@ -56,7 +57,9 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const BARS: usize = 8;
+const UI: usize = 9;
+const PASSES: usize = 10;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -547,6 +550,9 @@ impl Context {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            // The put-back's row keys: not read by the generation's passes, but every table of the heap now has the
+            // slot, so it is never a descriptor nobody wrote.
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(16));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
@@ -622,11 +628,106 @@ pub(crate) fn interface_ready() -> bool {
     crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
 
+/// The 24 bits of a row key that say which call wrote it (`mvfg.hlsl` PASS 8's `pad0`).
+const ROW_STAMP: u32 = 0x00FF_FFFF;
+/// The brightest texel (0..=255) a whole row of the title's picture may have and still be one of its cinematic
+/// letterbox rows: opaque black, the same test `crate::planes` makes for the interface plane's bars (max RGB <=
+/// 0.03). Real scene rows carry something brighter; a black row is interpolated from black rows either way.
+pub(crate) const ROW_BLACK: u32 = 8;
+
+/// A row key as `mvfg.hlsl` PASS 8 writes it: `stamp` and the row's brightest texel.
+#[inline]
+fn row_key(stamp: u32, luma: u32) -> u32 {
+    ((stamp & ROW_STAMP) << 8) | (luma & 0xff)
+}
+
+/// Whether `key` is a row `stamp` wrote and black enough to be a cinematic letterbox row.
+#[inline]
+fn row_is_bar(key: u32, stamp: u32, level: u32) -> bool {
+    key >> 8 == stamp & ROW_STAMP && key & 0xff <= level
+}
+
+/// The number of the row keys' next pass: one a call, so a row no thread wrote this call keeps an older number and
+/// is not taken for a bar (its contents before the first call are not a number any call uses often).
+fn next_stamp() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (NEXT.fetch_add(1, Relaxed) + 1) & ROW_STAMP
+}
+
+/// The row keys of the last pass, per picture height (a resize may want another): the largest texel of each row
+/// of the title's picture, stamped.
+static ROW_KEYS: Mutex<Vec<([u32; 2], ID3D12Resource)>> = Mutex::new(Vec::new());
+
+/// The rows a picture of `size` leaves above and below to show a camera of `aspect` (the view `crate::dlssfg`
+/// reads from the title): a camera wider than the picture letterboxes it vertically, `size[1] * (1 - picture /
+/// aspect) / 2` rows each side. (0, 0) when the camera is no wider than the picture: no letterbox to expect from
+/// its aspect.
+pub(crate) fn letterbox_rows(size: [u32; 2], aspect: f32) -> (u32, u32) {
+    if size[0] == 0 || size[1] == 0 || !(aspect > 0.0) {
+        return (0, 0);
+    }
+    let picture = size[0] as f32 / size[1] as f32;
+    if aspect <= picture * 1.01 {
+        return (0, 0);
+    }
+    let rows = (size[1] as f32 * (1.0 - picture / aspect) / 2.0).round() as u32;
+    let rows = rows.min(size[1] / 2);
+    (rows, rows)
+}
+
+/// Says, when it changes, what the camera's own aspect means for the picture: a cinematic camera wider than the
+/// picture is what letterboxes it (the rows `letterbox_rows` names), so a log without it is one in which the title
+/// draws its bars some other way. Called from the generators' branches of `crate::dlssfg::present`, frame
+/// generation on.
+pub(crate) fn note_picture_aspect(size: [u32; 2], aspect: f32) {
+    static LAST: Mutex<Option<f32>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|last| (last - aspect).abs() <= last.abs().max(aspect.abs()) * 0.01) {
+        return;
+    }
+    *last = Some(aspect);
+    let (top, bottom) = letterbox_rows(size, aspect);
+    tracing::info!(
+        camera_aspect = aspect,
+        picture = format_args!("{}x{}", size[0], size[1]),
+        letterbox_rows = format_args!("{top} top, {bottom} bottom"),
+        "frame generation: the camera's aspect, and the letterbox it makes of the picture"
+    );
+}
+
+fn row_texture(size: [u32; 2]) -> Result<ID3D12Resource, String> {
+    let mut keys = ROW_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, keys)) = keys.iter().find(|(made_for, _)| *made_for == size) {
+        return Ok(keys.clone());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(size[1].max(1)) * 4,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let keys_made = make_resource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the letterbox rows")?;
+    // Two sizes of picture in turn (a resize in flight); older ones are left to the allocator.
+    if keys.len() >= 4 {
+        keys.remove(0);
+    }
+    keys.push((size, keys_made.clone()));
+    Ok(keys_made)
+}
+
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
 /// where `picture` (the title's) and `hudless` (the same before the interface was drawn, [`crate::hudless`]) differ,
-/// `picture`'s, unmoved, so the interface does not move with the scene. `picture` and `hudless` of `size` and
-/// `format`, in the state of a shader's read outside the pixel stage; the outputs in that of unordered access; each
-/// left as it was. Err: what failed.
+/// `picture`'s, unmoved, so the interface does not move with the scene. Whole rows of `picture` that are black - a
+/// cinematic's letterbox bars - are put back whole, wherever the interpolation took the generated frame from
+/// (`mvfg.hlsl` PASS 8). `picture` and `hudless` of `size` and `format`, in the state of a shader's read outside the
+/// pixel stage; the outputs in that of unordered access; each left as it was. `hudless` may be `picture` itself
+/// where there is no colour without the interface: then only the letterbox rows are put back. Err: what failed.
 pub(crate) fn interface(
     list: &ID3D12GraphicsCommandList,
     picture: &ID3D12Resource,
@@ -653,8 +754,15 @@ pub(crate) fn interface(
     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= F_HDR;
     }
-    let constants = Constants { osz: size, flags, ..Default::default() };
-    // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
+    let rows = row_texture(size)?;
+    let stamp = next_stamp();
+    debug_assert!(
+        row_is_bar(row_key(stamp, 0), stamp, ROW_BLACK)
+            && !row_is_bar(row_key(stamp, ROW_BLACK + 1), stamp, ROW_BLACK)
+    );
+    let constants = Constants { osz: size, flags, pad: stamp, ..Default::default() };
+    // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame, u10 the row keys; the
+    // passes read no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: read_format(format),
@@ -669,6 +777,13 @@ pub(crate) fn interface(
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
+    let rows_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: size[1].max(1), ..Default::default() },
+        },
+    };
     let mut tables = Vec::with_capacity(outputs.len());
     for (k, output) in outputs.iter().enumerate() {
         let slot = (first + k as u32) % TABLES * TABLE;
@@ -678,6 +793,7 @@ pub(crate) fn interface(
             device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
+            device.CreateUnorderedAccessView(&rows, None::<&ID3D12Resource>, Some(&rows_uav), cpu(16));
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
@@ -688,15 +804,20 @@ pub(crate) fn interface(
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
         },
     };
-    // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
+    // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
-        list.SetPipelineState(&shared.pipelines[INTERFACE]);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+        // PASS 8 first: the rows of the title's picture that are black, stamped for the put-back below.
+        list.SetPipelineState(&shared.pipelines[BARS]);
+        list.SetComputeRootDescriptorTable(1, tables[0]);
+        list.Dispatch(size[0].div_ceil(64 * 16).max(1), size[1], 1);
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.SetPipelineState(&shared.pipelines[INTERFACE]);
         for table in tables {
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
@@ -704,4 +825,186 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+/// The format [`ui`] writes the interface's alpha in: one channel, enough precision for its edges (Streamline's
+/// UI color and alpha buffer asks against R10G10B10A2's two bits; `sl::kBufferTypeUIAlpha` is one channel).
+pub(crate) const UI_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
+
+/// Records on `list` the interface's alpha for `picture` against `hudless` (the same before the interface was
+/// drawn, [`crate::hudless`]) into `output`: where the two differ, in proportion to the difference, and whole rows
+/// of `picture` that are black - a cinematic's letterbox bars - whole (`mvfg.hlsl` PASS 9). `picture` and
+/// `hudless` of `size` and `format`, in the state of a shader's read outside the pixel stage; `output` of `size`,
+/// [`UI_FORMAT`], in that of unordered access; each left as it was. Err: what failed.
+pub(crate) fn ui(
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    hudless: &ID3D12Resource,
+    output: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
+    let shared = shared(device)?;
+    // SAFETY: live resources.
+    let (a, b, o) = unsafe { (picture.GetDesc(), hudless.GetDesc(), output.GetDesc()) };
+    if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
+        return Err(format!(
+            "the picture ({}x{} format {}) and the one without the interface ({}x{} format {}) differ",
+            a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
+        ));
+    }
+    if (o.Width as u32, o.Height) != (size[0], size[1]) || o.Format != UI_FORMAT {
+        return Err(format!(
+            "the interface's alpha ({}x{} format {}) is not one of {}x{} format {}",
+            o.Width, o.Height, o.Format.0, size[0], size[1], UI_FORMAT.0
+        ));
+    }
+    let mut flags = 0;
+    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        flags |= F_HDR;
+    }
+    let rows = row_texture(size)?;
+    let stamp = next_stamp();
+    let constants = Constants { osz: size, flags, pad: stamp, ..Default::default() };
+    // One table a frame: t0 the picture, t1 the one without the interface, u9 the alpha, u10 the row keys.
+    let first = shared.next.fetch_add(1, Relaxed);
+    let slot = first % TABLES * TABLE;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: read_format(format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: UI_FORMAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let rows_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: size[1].max(1), ..Default::default() },
+        },
+    };
+    // SAFETY: live resources and slots of our heap.
+    unsafe {
+        device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
+        device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
+        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
+        device.CreateUnorderedAccessView(&rows, None::<&ID3D12Resource>, Some(&rows_uav), cpu(16));
+    }
+    let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
+    let all_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; our heap, root signature and pipelines, live for the run; the table written above;
+    // the caller's resources live until the list has run.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        list.SetComputeRootSignature(&shared.root);
+        list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+        list.SetComputeRootDescriptorTable(1, table);
+        // PASS 8 first: the rows of the title's picture that are black, stamped for the alpha below.
+        list.SetPipelineState(&shared.pipelines[BARS]);
+        list.Dispatch(size[0].div_ceil(64 * 16).max(1), size[1], 1);
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.SetPipelineState(&shared.pipelines[UI]);
+        list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{letterbox_rows, row_is_bar, row_key, ROW_BLACK, ROW_STAMP};
+
+    /// Every pass of the shader compiles as the layer compiles it at the first generation: a pass added to
+    /// `mvfg.hlsl` that does not is not found on a machine mid-frame.
+    #[cfg(windows)]
+    #[test]
+    fn every_pass_compiles() {
+        for pass in 0..super::PASSES {
+            let source = format!("#define PASS {pass}\n{}", super::SOURCE);
+            if let Err(why) = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+                panic!("pass {pass} did not compile: {why}");
+            }
+        }
+    }
+
+    /// The rows of a picture `maxima` (each row's brightest texel) that lead and trail it, black: the cinematic
+    /// letterbox bands (the definition `mvfg.hlsl` PASS 8 keys row by row and PASS 7 stamps whole).
+    fn bar_rows(maxima: &[u32]) -> (usize, usize) {
+        let top = maxima.iter().take_while(|m| **m <= ROW_BLACK).count();
+        let bottom = maxima.iter().rev().take_while(|m| **m <= ROW_BLACK).count();
+        (top, bottom)
+    }
+
+    #[test]
+    fn black_bands_are_the_letterbox_rows_and_nothing_else() {
+        // 2160 rows, the 2.39:1 bars of a 4K picture: 276 each (a bright row of the scene between them).
+        let mut rows = [200u32; 2160];
+        rows[..276].fill(0);
+        rows[2160 - 276..].fill(0);
+        assert_eq!(bar_rows(&rows), (276, 276));
+        // The first row after the bar at the level itself: still black, one row more.
+        let mut grey = rows;
+        grey[276] = ROW_BLACK;
+        assert_eq!(bar_rows(&grey), (277, 276));
+        // One texel brighter than black anywhere in a row: that row is not a letterbox row.
+        let mut dark = [0u32; 2160];
+        dark[700] = ROW_BLACK + 1;
+        assert_eq!(bar_rows(&dark), (700, 2160 - 701));
+        // No bars: the whole picture is scene.
+        assert_eq!(bar_rows(&[120u32; 2160]), (0, 0));
+    }
+
+    #[test]
+    fn a_row_key_is_a_letterbox_row_only_for_the_call_that_wrote_it() {
+        let stamp = 0x12_3456;
+        assert!(row_is_bar(row_key(stamp, 0), stamp, ROW_BLACK));
+        assert!(row_is_bar(row_key(stamp, ROW_BLACK), stamp, ROW_BLACK));
+        // a scene row brighter than the level, the same row another call stamped, and the bytes of one stamp read
+        // as another: none is a bar.
+        assert!(!row_is_bar(row_key(stamp, ROW_BLACK + 1), stamp, ROW_BLACK));
+        assert!(!row_is_bar(row_key(stamp, 0), stamp + 1, ROW_BLACK));
+        assert!(!row_is_bar(row_key(stamp, 0), stamp ^ 0x100, ROW_BLACK));
+        // the stamp field is 24 bits: what wraps is the next call's, never read as this one's by accident for a
+        // whole row's key (the pass writes (stamp & 0xFFFFFF) << 8 | luma).
+        assert_eq!(row_key(ROW_STAMP + 1, 0), row_key(0, 0));
+    }
+
+    #[test]
+    fn a_wider_camera_letterboxes_the_picture_vertically() {
+        // A 2.39:1 cinematic camera on a 4K 16:9 picture: 277 rows of bar each side.
+        assert_eq!(letterbox_rows([3840, 2160], 2.39), (277, 277));
+        // 2.35:1: a little less.
+        assert_eq!(letterbox_rows([3840, 2160], 2.35), (263, 263));
+        // The picture's own aspect, a narrower camera (no letterbox of its own), or no size: nothing expected.
+        assert_eq!(letterbox_rows([3840, 2160], 16.0 / 9.0), (0, 0));
+        assert_eq!(letterbox_rows([3840, 2160], 1.5), (0, 0));
+        assert_eq!(letterbox_rows([0, 0], 2.39), (0, 0));
+        assert_eq!(letterbox_rows([3840, 2160], 0.0), (0, 0));
+    }
+
+    #[test]
+    fn a_put_back_row_of_the_title_wins_over_a_difference_of_a_few_levels() {
+        // PASS 7's weight: where the title's and the bare picture differ by 1..3 8-bit levels the old mask kept
+        // the generated frame (w = saturate(d * 64) < 1); a letterbox row is whole, whatever the difference.
+        let detail = |d: f32| (d * 64.0).clamp(0.0, 1.0);
+        assert!(detail(1.0 / 255.0) < 1.0);
+        assert!(detail(3.0 / 255.0) < 1.0);
+        assert_eq!(detail(4.0 / 255.0), 1.0);
+    }
 }

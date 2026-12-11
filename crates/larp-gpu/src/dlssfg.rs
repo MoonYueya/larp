@@ -823,6 +823,9 @@ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Frames of the title whose pictures were queued from the grid of the one
+/// before them (`grid_base`): they came before that picture's step was up.
+static EARLY: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
@@ -1218,6 +1221,56 @@ fn not_before(at: Instant, last: Option<Instant>, interval: Duration, each: u32)
     last.map_or(at, |last| at.max(last + half_step))
 }
 
+/// The time this frame's pictures are queued from: the step grid of the last
+/// picture queued, unless that is behind now (the frame came late, and the
+/// step before it is broken already). Queuing from now when the frame came
+/// early is what shortened the step before the title's own picture (12 ms
+/// against a 20.7 ms step in the 2026-12-11 09:29:25 sample): that pair reads
+/// as a hitch.
+fn grid_base(last: Option<Instant>, now: Instant) -> Instant {
+    match last {
+        Some(at) if at > now => at,
+        _ => now,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_keep_their_step_when_a_frame_of_the_title_comes_early() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    // No picture queued, the last one's time has passed, or it is now: from
+    // now.
+    assert_eq!(grid_base(None, t), t);
+    assert_eq!(grid_base(Some(at(5)), at(8)), at(8));
+    assert_eq!(grid_base(Some(at(8)), at(8)), at(8));
+    // The frame came early: the grid of the last picture is kept.
+    assert_eq!(grid_base(Some(at(28)), at(20)), at(28));
+}
+
+#[cfg(test)]
+#[test]
+fn an_early_frame_leaves_the_pictures_a_whole_step_apart() {
+    let t = Instant::now();
+    let step = Duration::from_millis(20);
+    let at = |ms| t + Duration::from_millis(ms);
+    // The pictures queued for the frame before: one at its half step, the
+    // title's own at the step after it.
+    let mut queued = vec![at(20), at(40)];
+    // The next frame comes early (at 30 instead of 40): its pictures follow
+    // the last one queued, not the frame's arrival.
+    let base = grid_base(queued.last().copied(), at(30));
+    queued.push(base + step);
+    queued.push(base + step * 2);
+    let gaps: Vec<u128> = queued.windows(2).map(|w| w[1].duration_since(w[0]).as_millis()).collect();
+    assert_eq!(gaps, vec![20, 20, 20]);
+    // A frame that comes late keeps the pictures before it as they were, and
+    // the ones after it start from now: one long step, then whole steps.
+    let base = grid_base(Some(at(40)), at(56));
+    assert_eq!(base, at(56));
+    assert_eq!((base + step).duration_since(at(40)).as_millis(), 36);
+}
+
 #[cfg(test)]
 #[test]
 fn a_picture_never_follows_the_one_before_by_less_than_half_a_step() {
@@ -1520,21 +1573,25 @@ impl Presenting {
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is due now (the
+    /// pictures are let go and the title's own picture keeps its time (the
     /// [`pacer`] shows it, out of this lock, so a present that waits for the
     /// screen's refresh does not hold the title back).
+    ///
+    /// Its time is kept: the arriving frame's pictures are queued from the
+    /// last time queued ([`present`]), so a frame that comes early no longer
+    /// shortens the step before this picture — the short pair that reads as a
+    /// hitch (12 ms against a 20.7 ms step in the 2026-12-11 09:29:25 sample)
+    /// — and the step after it stays whole. A generated picture whose time
+    /// has NOT passed must not be shown early either: showing it at the
+    /// present's instant is what put two pictures in one refresh period (the
+    /// tearing and the stutter of 2026-12-08 15:51) whenever the title's
+    /// frames ran long enough that the generated ones were still in the future.
+    /// A picture whose time passes while the pacer is behind is shown by it
+    /// at once ([`take_due`]).
     fn catch_up(&mut self) {
-        // A new present of the title's: the pictures that wait belong to the
-        // frame before it. Their own times are the step they were queued at;
-        // one still due is shown now, the rest go. A picture whose time has
-        // NOT passed must not be shown early: showing it at the present's
-        // instant is what put two pictures in one refresh period (the tearing
-        // and the stutter of 2026-12-08 15:51) whenever the title's frames
-        // ran long enough that the generated ones were still in the future.
         self.anchor = None;
         let now = Instant::now();
         let waiting = std::mem::take(&mut self.waiting);
-        let mut kept = false;
         let mut due = Vec::new();
         for (at, shown) in waiting {
             match shown {
@@ -1546,14 +1603,11 @@ impl Presenting {
                         DROPPED.fetch_add(1, Relaxed);
                     }
                 }
-                Shown::Kept => kept = true,
+                Shown::Kept => {
+                    LATE.fetch_add(1, Relaxed);
+                    due.push((at, Shown::Kept));
+                }
             }
-        }
-        if kept {
-            LATE.fetch_add(1, Relaxed);
-            // The title's own picture is the newest there is, and it is due
-            // now; it goes after whatever was already due, never before it.
-            due.push((now, Shown::Kept));
         }
         for entry in due.into_iter().rev() {
             self.waiting.push_front(entry);
@@ -2114,7 +2168,7 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let hudless = crate::hudless::presented(&shown.texture).map(|(bare, _)| bare);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2303,6 +2357,7 @@ pub(crate) fn present(
                             let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                             (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                         });
+                        crate::mvfg::note_picture_aspect(size, view.aspect);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2326,15 +2381,18 @@ pub(crate) fn present(
                             hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
+                        if failure.is_none() {
                             let generated = &pictures.generated[..1];
-                            match crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                            // Without a colour without the interface (its copy missing this frame), only the
+                            // letterbox rows are put back: `hudless` is then the picture itself.
+                            let without = bare.unwrap_or(&pictures.kept);
+                            match crate::mvfg::interface(list, &pictures.kept, without, generated, size, format) {
                                 Ok(()) => {
                                     static ONCE: AtomicBool = AtomicBool::new(false);
                                     if !ONCE.swap(true, Relaxed) {
                                         tracing::info!(
-                                            "{} frame generation: the interface is put back, unmoved, over the frame \
-                                             generated without it (first time)",
+                                            "{} frame generation: the interface and the letterbox rows are put back, \
+                                             unmoved, over the frame generated without it (first time)",
                                             context.library().name()
                                         );
                                     }
@@ -2361,6 +2419,7 @@ pub(crate) fn present(
                             let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                             (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                         });
+                        crate::mvfg::note_picture_aspect(size, view.aspect);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -2375,11 +2434,14 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
+                        if failure.is_none() {
+                            // Without a colour without the interface (its copy missing this frame), only the
+                            // letterbox rows are put back: `hudless` is then the picture itself.
+                            let without = bare.unwrap_or(&pictures.kept);
                             match crate::mvfg::interface(
                                 list,
                                 &pictures.kept,
-                                bare,
+                                without,
                                 &pictures.generated,
                                 size,
                                 format,
@@ -2388,8 +2450,8 @@ pub(crate) fn present(
                                     static ONCE: AtomicBool = AtomicBool::new(false);
                                     if !ONCE.swap(true, Relaxed) {
                                         tracing::info!(
-                                            "MVFG frame generation: the interface is put back, unmoved, over \
-                                             the frames generated without it (first time)"
+                                            "MVFG frame generation: the interface and the letterbox rows are put back, \
+                                             unmoved, over the frames generated without it (first time)"
                                         );
                                     }
                                 }
@@ -2481,12 +2543,17 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // Each picture at its own step of the title's frame time, counted from
     // the moment the generation was recorded (the latest present of the
-    // title's): the generated ones at the steps after it, the title's own at
-    // the next present. A frame that comes late is not chased: its times are
-    // ahead of this moment, and one the pacer finds already due is shown at
-    // once (`take_due`), never a burst of past times.
+    // title's), or from the grid of the last picture queued where this frame
+    // came before it — so a frame that comes early does not shorten the step
+    // before it ([`grid_base`]). A frame that comes late is not chased: its
+    // times are ahead of this moment, and one the pacer finds already due is
+    // shown at once (`take_due`), never a burst of past times.
     let step = p.interval / (each + 1);
-    let base = Instant::now();
+    let now = Instant::now();
+    let base = grid_base(p.waiting.back().map(|&(at, _)| at), now);
+    if base != now {
+        EARLY.fetch_add(1, Relaxed);
+    }
     for k in 0..each {
         p.waiting.push_back((base + step * (k + 1), Shown::Generated(k as usize)));
     }
@@ -2659,6 +2726,7 @@ fn pacer() {
     let mut window_started = Instant::now();
     let mut window_presents = 0u32;
     let mut window_title = TITLE_FRAMES.load(Relaxed);
+    let mut window_early = EARLY.load(Relaxed);
     let mut last_shown: Option<Instant> = None;
     let mut intervals: Vec<u32> = Vec::new();
     // What the display reports of those presents (shown, dropped, refreshes each stayed).
@@ -2749,6 +2817,7 @@ fn pacer() {
                             };
                             let seconds = window_started.elapsed().as_secs_f64();
                             let title = TITLE_FRAMES.load(Relaxed);
+                            let early = EARLY.load(Relaxed);
                             // What the display made of those presents: pictures it reports shown
                             // (the rest were dropped or replaced within a refresh), and the refreshes
                             // each stayed on screen.
@@ -2764,6 +2833,7 @@ fn pacer() {
                                 p95_ms = at(0.95),
                                 shortest_ms = at(0.0),
                                 longest_ms = at(1.0),
+                                early_frames = early.saturating_sub(window_early),
                                 shown_by_display = shown,
                                 undisplayed = u64::from(window_presents).saturating_sub(shown),
                                 refreshes_each = if shown == 0 { 0.0 } else { vblanks as f64 / shown as f64 },
@@ -2779,6 +2849,7 @@ fn pacer() {
                             window_started = Instant::now();
                             window_presents = 0;
                             window_title = title;
+                            window_early = early;
                             window_shown = screen.shown;
                             window_vblanks = screen.vblanks;
                             intervals.clear();

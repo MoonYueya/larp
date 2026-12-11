@@ -63,6 +63,16 @@ const VIEWPORT_FG: u32 = 0;
 /// the input copies of `crate::dlssfg`.
 const INPUT_STATE: u32 = 0x40;
 
+/// A tag's resource, with the size and native format Streamline reads of it; `state` is what the texture must
+/// be in when the tag is used.
+fn tagged_resource(texture: &ID3D12Resource, state: u32, size: [u32; 2], format: u32) -> abi::Resource {
+    let mut resource = abi::Resource::texture(texture.as_raw(), state);
+    resource.width = size[0];
+    resource.height = size[1];
+    resource.native_format = format;
+    resource
+}
+
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -839,10 +849,19 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// `size` (the back buffer's) in `format` (its DXGI format): the frame's
+/// constants and tags, and frame generation switched as the layer's setting
+/// asks. `hudless` and `ui`: the frame's colour without the interface and
+/// the interface's alpha ([`crate::hudless`]), tagged for DLSS-G's UI
+/// recomposition when both are given. Call only on a swap chain that is
+/// Streamline's ([`live`]).
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    format: u32,
+    hudless: Option<&ID3D12Resource>,
+    ui: Option<&ID3D12Resource>,
+) {
     if !live() {
         return;
     }
@@ -858,12 +877,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, format);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, format);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -878,10 +897,40 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
+        // The frame's colour without the interface and the interface's alpha: DLSS-G recomposes the interface
+        // over its frames unmoved from these (`enableUserInterfaceRecomposition`), the cinematic letterbox rows
+        // and the HUD included.
+        let mut without = hudless.map(|texture| tagged_resource(texture, INPUT_STATE, size, format));
+        let mut alpha = ui.map(|texture| tagged_resource(texture, INPUT_STATE, size, abi::FORMAT_R8_UNORM));
+        let mut tags = Vec::with_capacity(4);
+        tags.push(abi::ResourceTag::new(
+            &mut depth,
+            abi::BUFFER_DEPTH,
+            abi::VALID_UNTIL_PRESENT,
+            abi::Extent::sized(f.render),
+        ));
+        tags.push(abi::ResourceTag::new(
+            &mut vectors,
+            abi::BUFFER_MOTION_VECTORS,
+            abi::VALID_UNTIL_PRESENT,
+            abi::Extent::sized(f.vectors_size),
+        ));
+        if let Some(resource) = without.as_mut() {
+            tags.push(abi::ResourceTag::new(
+                resource,
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
+        if let Some(resource) = alpha.as_mut() {
+            tags.push(abi::ResourceTag::new(
+                resource,
+                abi::BUFFER_UI_ALPHA,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -918,22 +967,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, size, format);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2], format: u32) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    // The interface is recomposed over the generated frames from the colour without it and its alpha
+    // (`crate::hudless`), which are tagged at each present: only where the picture is 8-bit, the pass's one
+    // channel's range.
+    let ui = matches!(format, 28 | 87);
+    let put_options = |options: &mut abi::DlssgOptions| {
+        options.hud_less_buffer_format = format;
+        options.ui_buffer_format = abi::FORMAT_R8_UNORM;
+        options.enable_user_interface_recomposition = if ui { abi::TRUE } else { abi::FALSE };
+    };
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        put_options(&mut options);
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -962,6 +1021,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        put_options(&mut options);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }

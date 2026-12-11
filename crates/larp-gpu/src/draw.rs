@@ -6547,24 +6547,25 @@ impl State {
     /// With frame generation (`crate::hudless`), before a draw into one
     /// colour target without depth: if the target is one the title
     /// presents, the draw is told there, where the colour without the
-    /// interface is copied in front of the title's interface composite.
-    /// `triangle`: one triangle, one instance (the composite's shape).
-    /// Only copies and barriers are recorded; the target is moved back to
-    /// a render target by the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    /// interface is copied in front of the title's interface composite
+    /// (true: this draw is that composite). `triangle`: one triangle, one
+    /// instance (the composite's shape). Only copies and barriers are
+    /// recorded; the target is moved back to a render target by the draw's
+    /// own preparation.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) -> bool {
         if self.depth != 0 {
-            return;
+            return false;
         }
         let &[target] = self.targets.as_slice() else {
-            return;
+            return false;
         };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
+            return false;
         };
         if p.compute || p.mesh {
-            return;
+            return false;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, p, triangle)
     }
 
     /// The slices actually passed to RSSetViewports/RSSetScissorRects for
@@ -6621,9 +6622,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
-        }
+        let composite = crate::hudless::wanted() && self.before_shown_target(list, vertices == 3 && instances == 1);
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -6677,6 +6676,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        if composite
+            && let &[target] = self.targets.as_slice()
+        {
+            crate::hudless::after_target_draw(list, target as This, ran);
         }
         self.queried(list, ran);
         if !ran {
@@ -6940,7 +6944,7 @@ impl State {
             once!("rectangles: indexed ones not drawn");
         }
         if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
+            let _ = self.before_shown_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
