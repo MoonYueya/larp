@@ -1080,28 +1080,95 @@ fn page_name(page: usize) -> &'static str {
     }
 }
 
-fn title_row(page: usize) -> Row {
-    let mut title = vec![span(TEXT_AT, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let pages = visible_pages();
-    let page_names: Vec<&str> = pages.iter().map(|&p| page_name(p)).collect();
-    let tabs_width: u16 = page_names
-        .iter()
-        .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let selected = pages[i] == page;
-        let tone = if selected { Tone::Value } else { Tone::Dim };
-        let text = if selected {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = larp_core::i18n::display_width(&text) as u16 + 4;
-        title.push(span(column, text, tone));
-        column += width;
+/// The widest gap between two tabs, used when the names fit beside the title.
+const TAB_GAP: u16 = 4;
+
+/// Where the page tabs sit on the title: beside it when the whole names fit
+/// with some gap (the widest that fits preferred), else on a row of their own
+/// under it, at the panel's text edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabLayout {
+    own_row: bool,
+    start: u16,
+    gap: u16,
+}
+
+fn tab_layout(title_end: u16, widths: &[u16]) -> TabLayout {
+    let gaps = widths.len().saturating_sub(1) as u16;
+    let total: u16 = widths.iter().sum();
+    for gap in (0..=TAB_GAP).rev() {
+        let span = total + gap * gaps;
+        if span <= WHEN_RIGHT && WHEN_RIGHT - span > title_end {
+            return TabLayout {
+                own_row: false,
+                start: WHEN_RIGHT - span,
+                gap,
+            };
+        }
     }
-    row(Band::Title, title)
+    let gap = if gaps == 0 {
+        0
+    } else {
+        (WHEN_RIGHT - TEXT_AT)
+            .saturating_sub(total)
+            .checked_div(gaps)
+            .unwrap_or(0)
+            .min(TAB_GAP)
+    };
+    TabLayout {
+        own_row: true,
+        start: TEXT_AT,
+        gap,
+    }
+}
+
+/// The title row, and the page tabs beside it. Every tab shows its whole name:
+/// the gaps between them compress as far as they must, and when the title and
+/// the names still cannot share a row (long translations, the doubled title)
+/// the tabs take a row of their own rather than lose a character.
+fn title_rows(page: usize) -> Vec<Row> {
+    let title = larp_core::i18n::text("menu.title");
+    let pages = visible_pages();
+    let tabs: Vec<(String, u16, bool)> = pages
+        .iter()
+        .map(|&p| {
+            let name = page_name(p);
+            let selected = p == page;
+            let text = if selected {
+                format!("[{name}]")
+            } else {
+                format!(" {name} ")
+            };
+            let width = larp_core::i18n::display_width(&text) as u16;
+            (text, width, selected)
+        })
+        .collect();
+    // The title row draws its first span at twice the size.
+    let title_end = TEXT_AT + 2 * larp_core::i18n::display_width(&title) as u16;
+    let widths: Vec<u16> = tabs.iter().map(|tab| tab.1).collect();
+    let layout = tab_layout(title_end, &widths);
+    let tone = |selected: bool| if selected { Tone::Value } else { Tone::Dim };
+    let mut column = layout.start;
+    let mut spans = Vec::new();
+    for (text, width, selected) in tabs {
+        spans.push(span(column, text, tone(selected)));
+        column += width + layout.gap;
+    }
+    let mut rows = Vec::new();
+    if layout.own_row {
+        rows.push(row(Band::Title, vec![span(TEXT_AT, title, Tone::Heading)]));
+    } else {
+        spans.insert(0, span(TEXT_AT, title, Tone::Heading));
+    }
+    rows.push(row(
+        if layout.own_row {
+            Band::Plain
+        } else {
+            Band::Title
+        },
+        spans,
+    ));
+    rows
 }
 
 /// The localized label / about of a rebind row; the table's English is the fallback.
@@ -1929,7 +1996,7 @@ fn show_controls(s: &State) {
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
-    rows.push(title_row(TAB_CONTROLS));
+    rows.extend(title_rows(TAB_CONTROLS));
     // The position in the list against the right edge, as the other pages.
     let count = format!("{}/{}", at + 1, list.len());
     let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
@@ -2118,7 +2185,7 @@ fn show_mfg(s: &State) {
     let mfg = mfg_settings();
     let at = s.menu.cursor[TAB_MFG].min(MFG_ROWS.len() - 1);
     let mut rows = Vec::new();
-    rows.push(title_row(TAB_MFG));
+    rows.extend(title_rows(TAB_MFG));
     // The position in the list against the right edge, as the other pages.
     let count = format!("{}/{}", at + 1, MFG_ROWS.len());
     let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
@@ -2224,7 +2291,7 @@ fn show_classic(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    rows.push(title_row(page));
+    rows.extend(title_rows(page));
     let about_page = match page {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
         _ => larp_core::i18n::text("menu.page_about.untested"),
@@ -2387,7 +2454,7 @@ fn show_classic(s: &State) {
 
 #[cfg(test)]
 mod locale_tests {
-    use super::{VALUE_AT, WHEN_RIGHT, when_at};
+    use super::{COLUMNS, TEXT_AT, VALUE_AT, WHEN_RIGHT, tab_layout, when_at};
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -2537,6 +2604,70 @@ mod locale_tests {
                 assert!(at >= VALUE_AT + 8, "{locale} {key}: {text} starts at {at}");
             }
         }
+    }
+
+    /// The title row's tabs: every locale shows all four page names whole.
+    /// The gaps between them take the widest value that clears the doubled
+    /// title, shrink when they must, and the tabs move to a row of their own
+    /// when no gap lets them share the title's row. A tab is never cut and
+    /// never runs past the panel's right edge (which the renderer turns into
+    /// "..": the untested tab used to end at column 82 and read "未..").
+    #[test]
+    fn every_locale_shows_every_page_tab_in_full() {
+        for locale in ["en.json", "zh-CN.json", "zh-TW.json", "de.json", "es.json", "fr.json", "it.json", "pl.json", "pt-BR.json", "ru.json", "tr.json"] {
+            let title = message_text(locale, "menu.title").unwrap_or_else(|| panic!("{locale}: no menu.title"));
+            let widths: Vec<u16> = ["picture", "controls", "mfg", "untested"]
+                .iter()
+                .map(|page| {
+                    let key = format!("menu.page.{page}");
+                    let name = message_text(locale, &key).unwrap_or_else(|| panic!("{locale}: no {key}"));
+                    // The selected tab is bracketed and the rest padded: two columns.
+                    larp_core::i18n::display_width(&name) as u16 + 2
+                })
+                .collect();
+            let title_end = TEXT_AT + 2 * larp_core::i18n::display_width(&title) as u16;
+            assert!(title_end < COLUMNS, "{locale}: the title ends at {title_end}");
+            let layout = tab_layout(title_end, &widths);
+            let gaps = widths.len() as u16 - 1;
+            let end = layout.start + widths.iter().sum::<u16>() + layout.gap * gaps;
+            assert!(
+                end <= WHEN_RIGHT,
+                "{locale}: the tabs end at {end}, past {WHEN_RIGHT}: {}",
+                layout.own_row
+            );
+            if layout.own_row {
+                assert_eq!(layout.start, TEXT_AT, "{locale}: own row starts at the text edge");
+            } else {
+                assert!(layout.start > title_end, "{locale}: tabs start at {} over the title", layout.start);
+            }
+        }
+    }
+
+    /// The four Chinese tabs beside the title need fewer columns than the bug
+    /// code assumed; the longest (bracketed) selected name still ends clear.
+    #[test]
+    fn the_chinese_tabs_share_the_title_row_with_room_to_spare() {
+        // "[画面]" " 控制 " " MFG " "[未知效果]" in display columns.
+        let widths = [6, 6, 5, 10];
+        let layout = tab_layout(TEXT_AT + 2 * 4, &widths);
+        assert!(!layout.own_row, "they fit beside the title");
+        assert_eq!(layout.gap, 4, "and need no squeezing");
+        let end = layout.start + widths.iter().sum::<u16>() + layout.gap * 3;
+        assert_eq!(end, WHEN_RIGHT);
+    }
+
+    /// With names as long as Russian's the title and the tabs cannot share a
+    /// row; the tabs then take the next one, still ending inside the panel.
+    #[test]
+    fn long_page_names_take_a_row_of_their_own() {
+        // " Картинка ", " Управление ", " MFG ", " Неизвестно " in columns.
+        let widths = [18, 20, 5, 20];
+        let layout = tab_layout(TEXT_AT + 2 * 18, &widths);
+        assert!(layout.own_row);
+        assert_eq!(layout.start, TEXT_AT);
+        let end = layout.start + widths.iter().sum::<u16>() + layout.gap * 3;
+        assert!(end <= WHEN_RIGHT, "the row ends at {end}");
+        assert!(layout.gap * 3 < 18, "the gap squeezes to fit: {}", layout.gap);
     }
 }
 
