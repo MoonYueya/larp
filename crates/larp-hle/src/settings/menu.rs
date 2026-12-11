@@ -1048,7 +1048,7 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
+        let width = larp_core::i18n::display_width(&text) as u16 + 4;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -2165,12 +2165,18 @@ fn show_classic(s: &State) {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
         _ => larp_core::i18n::text("menu.page_about.untested"),
     };
+    // The position in the list against the right edge; the carets say the
+    // list runs past the rows shown.
+    let count = match (top > 0, top + VISIBLE < list.len()) {
+        (true, true) => format!("^ {}/{} v", at + 1, list.len()),
+        (true, false) => format!("^ {}/{}", at + 1, list.len()),
+        (false, true) => format!("{}/{} v", at + 1, list.len()),
+        (false, false) => format!("{}/{}", at + 1, list.len()),
+    };
+    let count_at = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
     rows.push(row(
         Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
+        vec![span(1, about_page, Tone::Dim), span(count_at, count, Tone::Dim)],
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {

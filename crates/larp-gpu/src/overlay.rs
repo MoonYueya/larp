@@ -106,7 +106,7 @@ impl Panel {
     pub fn fit(mut self, least: u16) -> Self {
         let edge = self.columns;
         let width = |row: &Row, i: usize| {
-            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
+            let big = if matches!(row.band, Band::Head | Band::Title) && i == 0 { 2 } else { 1 };
             larp_core::i18n::display_width(&row.spans[i].text) as u16 * big
         };
         let mut wanted = edge.max(least);
@@ -330,7 +330,7 @@ const CELL_W: u32 = 12;
 const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
 const ROW_H: u32 = 26;
-const TITLE_H: u32 = 34;
+const TITLE_H: u32 = 44;
 const RULE_H: u32 = 12;
 const MARGIN: u32 = 20;
 
@@ -368,15 +368,17 @@ impl Look {
 const BACKGROUND: [u8; 3] = [16, 18, 24];
 const BORDER: [u8; 3] = [58, 74, 102];
 const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
+const SELECTED_BAND: [u8; 3] = [40, 60, 96];
+/// The bar at the left of the row being changed.
+const SELECTED_MARK: [u8; 3] = [132, 196, 255];
+const RULE: [u8; 3] = [50, 60, 78];
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Heading => [238, 241, 246],
         Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
+        Tone::Dim => [138, 150, 166],
         Tone::Value => [146, 210, 255],
         Tone::Fixed => [228, 182, 100],
         Tone::Now => [132, 204, 148],
@@ -429,6 +431,28 @@ pub(crate) struct Picture {
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
 }
 
+/// `text` in at most `width` columns, each of its glyphs `big` columns wide,
+/// with `..` in place of the end when it had to be cut: a translated label
+/// longer than its column.
+fn clip(text: &str, width: u32, big: u32) -> String {
+    if (larp_core::i18n::display_width(text) as u32).saturating_mul(big) <= width {
+        return text.to_owned();
+    }
+    let room = width.saturating_sub(2);
+    let mut out = String::new();
+    let mut col = 0u32;
+    for c in text.chars() {
+        let cw = (larp_core::i18n::char_width(c) as u32).saturating_mul(big);
+        if col + cw > room {
+            break;
+        }
+        out.push(c);
+        col += cw;
+    }
+    out.push_str("..");
+    out
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
@@ -458,13 +482,18 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, String, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Selected => {
+                let (left, right) = (px(look.margin / 2), width - px(look.margin / 2));
+                fill(left, y0, right, y1, SELECTED_BAND);
+                // A bar marks the row the cursor is on.
+                fill(left, y0, left + px(2).max(1), y1, SELECTED_MARK);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
@@ -506,10 +535,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
             Band::Plain | Band::Head => {}
         }
-        // Glyphs sit in the middle of their row. In a head row the first
-        // span's are twice the size and the others stand on its baseline (a
-        // glyph's is 14 of its 18 rows down).
-        let head = row.band == Band::Head;
+        // Glyphs sit in the middle of their row. In a head or the title row
+        // the first span's are twice the size and the others stand on its
+        // baseline (a glyph's is 14 of its 18 rows down).
+        let head = matches!(row.band, Band::Head | Band::Title);
         let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
         for (n, span) in row.spans.iter().enumerate() {
             let (big, at) = match (head, n) {
@@ -517,7 +546,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            // A span ends one column before the next one starts: translated
+            // labels that run longer are cut there, not under their value.
+            let column = u32::from(span.column);
+            let limit = row
+                .spans
+                .get(n + 1)
+                .filter(|next| next.column > span.column.saturating_add(1))
+                .map_or(u32::from(panel.columns), |next| u32::from(next.column) - 1);
+            let text = clip(&span.text, limit.saturating_sub(column), big);
+            texts.push((column, at, big, text, tone(span.tone)));
         }
         y += rh;
     }
@@ -1278,7 +1316,7 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{Band, Panel, Row, Span, Tone, clip};
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
@@ -1339,5 +1377,16 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn a_label_longer_than_its_column_is_cut_before_its_value() {
+        // 10 columns: eight of text and the `..`.
+        assert_eq!(clip("Upscaler sharpening", 10, 1), "Upscaler..");
+        assert_eq!(clip("short", 10, 1), "short");
+        // Two columns a glyph: three of them and the `..`.
+        assert_eq!(clip("超分辨率模式", 8, 1), "超分辨..");
+        // The title's first span is drawn twice as wide.
+        assert_eq!(clip("upscaler", 10, 2), "upsc..");
     }
 }
